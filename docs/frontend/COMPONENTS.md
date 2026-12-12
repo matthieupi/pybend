@@ -1,9 +1,8 @@
 # Components and navigation
 
-[Frontend guide](ARCHITECTURE.md) · [Lifecycle and custom renderers](../../packages/n3tx-ui/docs/components.md)
-
-Import the module for every tag used by a page. Paths below are browser URLs in
-the native combined static namespace, not separate package mounts.
+In the [app shell](ARCHITECTURE.md#1-bootstrap-through-the-native-app), import
+`/components/<tag>.js` for each element the page or router mounts. Use `model`
+for a collection and `ref` for a record.
 
 ## Component catalog
 
@@ -16,18 +15,17 @@ the native combined static namespace, not separate package mounts.
 | `ntx-user.js` | User avatar/summary, default larger views | Entity ref |
 | `ntx-method.js` | Schema-declared method form/action | `model`, `uuid`, `method`, `layout`, `label` |
 | `ntx-stream.js` | Streaming method consumer | Method inputs plus `show-output` |
-| `ntx-router.js` | Mounts route views, preserves home slot | `name`, hash behavior |
+| `ntx-router.js` | Mounts route views, preserves home slot | `name`, `no-hash` disables URL sync |
 | `ntx-sidebar.js` | Model navigation and route templates | `router`, `brand`, `subtitle`, `brand-logo` |
 | `ntx-topbar.js` | Auth-aware header and user menu | `brand`, slotted navigation |
 | `ntx-profile.js` | Profile view | Import when exposing topbar profile route |
 | `ntx-theme-button.js` | Configured theme cycling | Explicit placement in shell slots |
-| `ntx-icon.js` | Registered SVG, image, emoji or text icon | Icon token |
-| `ntx-modal.js` | Modal overlay | Programmatic modal API |
+| `ntx-icon.js` | Registered SVG, image, emoji or text icon | `value`, `label`, `title`, `decorative` |
+| `ntx-modal.js` | Modal overlay | [Modal API](#modal-api) |
 | `ntx-ref-picker.js` | Reference selection/creation | Used by field rendering |
 | `ntx-list-field.js` | Array field display/edit | Used by Formidable |
 
-`ntx-favorites` and `ntx-logs` are example-local, not UI package components.
-Agent tags are documented by [n3tx-agents](../../packages/n3tx-agents/README.md).
+See [n3tx-agents](../../packages/n3tx-agents/README.md) for agent tags.
 
 ## Entity and collection usage
 
@@ -38,98 +36,97 @@ Agent tags are documented by [n3tx-agents](../../packages/n3tx-agents/README.md)
 <ntx-table model="Issue" allow-create></ntx-table>
 ```
 
-`allow-create` requests a permission-gated affordance, not an access grant.
-Size modes are `xs`, `sm`, `md`, `lg`, `xl`, with `row` reserved for table rows.
-See [adaptive display](../../packages/n3tx-ui/docs/components.md#adaptive-display-and-styles).
-List children are selected through templates, `childTag`, and schema hints; see
-[collection extension](../../packages/n3tx-ui/docs/components.md#collections).
-For separate filtered lists of the same model, use the optional
-[instance-owned method-query contract](../../packages/n3tx-ui/docs/components.md#independent-method-query-lists).
-It reuses the native list presentation while isolating membership and pagination;
-NTT continues sharing record values.
+`allow-create` shows the create control when permissions allow. Set `item-display`
+to force a [card size](../../packages/n3tx-ui/docs/components.md#adaptive-display-and-styles)
+or use a [child template](../../packages/n3tx-ui/docs/components.md#collections)
+for custom markup. Give each filtered list its own
+[`query`](../../packages/n3tx-ui/docs/components.md#independent-native-list-queries).
 
 ## Method controls
 
+Mount the control once its caller is available:
+
+```text
+Issue class loaded → schema.methods[method]
+  ├─ class method ──────────────────────→ Issue.call(...)
+  └─ instance method → wait for Issue/1 → entity.call(...)
+
+Instance example: dispatch resolve with {resolution}
+  ├─ immediately → status: 'sent'
+  └─ later       → Issue/1 receives _response_ or ERROR
+```
+
+For example, the tutorial's `resolve` asks for a `resolution`:
+
 ```html
-<!-- Assumes Issue.comment exists in schema and Issue/1 exists. -->
-<ntx-method model="Issue" uuid="1" method="comment" label="Comment"></ntx-method>
+<ntx-method model="Issue" uuid="1" method="resolve" label="Resolve"></ntx-method>
 ```
 
 | Attribute | Meaning |
 |---|---|
-| `method` | Schema method name, not arbitrary HTTP path |
+| `method` | Method name from `schema.methods` |
 | `uuid` | Member ID for instance-scoped methods |
-| `layout` | `fieldset`, `inline`, or `button` |
-| `mode` | Manual submit or automatic input-driven invocation |
+| `layout` | `fieldset` (default), `inline`, or `button` |
+| `mode` | `manual` (default) submits explicitly; `auto` invokes on input/change |
 | `label`, `button-label`, `placeholder`, `widget` | Presentation overrides |
 | `icon`, `count-field`, `show-label` | Compact button presentation |
-| `forward` | Optional result forwarding target |
 
-Optional parameters can be disclosed separately from required ones. For streams,
-import/use `ntx-stream`; `show-output` enables the plain response box. See
-[stream lifecycle](../../packages/n3tx-ui/docs/components.md#methods-and-streams)
-and [transport limitations](TRANSPORT.md).
+`ui.attach_to` places the action after a field. Expand the disclosure to edit
+optional or defaulted inputs. `callMethod()` reads and validates controls, calls
+the class or entity with `meta.inbox='_response_'` and records `status:'sent'`.
+Inline forms clear on dispatch. The class or entity receives the reply.
+Only the entity implements [`_response_`](MESSAGE_PROTOCOL.md#writes-and-responses).
+Class actions need explicit result handling to update the control or refresh the list.
+[Stream controls](../../packages/n3tx-ui/docs/components.md#methods-and-streams)
+require their own input handling.
 
 ## Routing
 
-`Router` is the navigation-state actor; `ntx-router` owns DOM mounting. URL hash
-sync is enabled by default. The declared light-DOM children form the home view:
-
-```html
-<ntx-router name="main">
-  <ntx-list model="Issue"></ntx-list>
-</ntx-router>
-```
+Place the home view inside `<ntx-router name="main">`. The router reuses that
+slot on return and synchronizes the URL hash unless you set `no-hash`.
 
 | Hash | Meaning |
 |---|---|
 | Empty hash / `#` | Home slot |
-| `#Issue` or `#Issue/@` | Default collection |
+| `#Issue` | Legacy collection, `renderer.list -> ntx-list` |
+| `#Issue/@` | Default collection: `renderer.page → renderer.list → ntx-list` |
 | `#Issue/@table` | Named collection view |
-| `#Issue/1` or `#Issue/1/@` | Default member view (`display="lg"`) |
+| `#Issue/1` or `#Issue/1/@` | Default member: `renderer.detail → renderer.item → ntx-item` (`display="lg"`) |
 | `#Issue/1/@detail` | Named member view |
-| `#Issue/1/comment` | Method/action route |
-| `#Issue/1/@comment` | View named comment, not a method |
+| `#Issue/1/resolve` | Method/action view |
+| `#Issue/1/@resolve` | Named view; requires a declared `renderer.resolve` |
 | `#@profile` | App view, conventionally `ntx-profile` |
-| `#Issue/1/Comment/2` | Legacy nested alias; resolves child identity `Comment/2` |
+| `#Issue/1/Comment/2` | Nested alias; mounts `data-model="Comment" ref="Comment/2"` |
 
-```text
-default collection -> renderer.page -> renderer.list -> ntx-list
-default member     -> renderer.detail -> renderer.item -> ntx-item
-named view         -> renderer[view] -> known fallback -> reject unknown
-```
-
-Known fallbacks: list/table for collections; item/detail/chat for members. Path
-`@view` takes priority over legacy `?view=...`; the internal `view` query key is
-not passed as a component attribute. Other view query parameters are passed on.
-View tokens and custom-element tags are validated before mounting.
-
-Legacy nested aliases preserve navigation compatibility, not nested storage or
-transport identity. The child mounts with `data-model="Comment" ref="Comment/2"`.
-Never synthesize a parent-scoped `$id` from a hash route.
+Named views use `renderer[view]`, then built-in fallbacks (`list`, `table`
+for collections; `item`, `detail`, `chat` for members). Unknown names fail
+resolution. `@view` takes priority over `?view=...`; other parameters become
+attributes. [Direct HTML routes](../../packages/n3tx-ui/docs/viewable-mixin.md#html-view-routes)
+load a separate shell.
 
 Programmatic navigation after the router is connected:
 
 ```javascript
 import { getRouter } from '/core/Router.js';
 const router = getRouter('main');
-router.NAVIGATE('Issue/@table');
-// For a page-local view without a serializable hash:
-router.NAVIGATE({tag: 'ntx-list', attrs: {model: 'Issue'}, title: 'Issues'});
+router.NAVIGATE({route: 'Issue/@table', reset: true});
+router.NAVIGATE('Issue/1/@');
+router.BACK();
 ```
 
-`NAVIGATE` normally pushes history; reset navigation clears it. `BACK` restores
-the prior view, and returning home reprojects the existing light-DOM slot.
-Browser history/deep links are synchronized, but object routes are programmatic
-only. Import selected renderer modules yourself; hash routing does not load
-arbitrary modules. Python [HTML view routes](../../packages/n3tx-ui/docs/viewable-mixin.md#html-view-routes)
-use a different, conventional module-loading shell.
+Pass a route string or `{route,reset}`. The router saves the previous route:
+
+```text
+          Back stack      Current
+reset →   []              Issue/@table
+push  →   [Issue/@table]  Issue/1/@
+BACK  →   []              Issue/@table
+```
 
 ## Shell composition
 
-Sidebar light-DOM children describe model routes. Tables navigate to table views
-but use a compact list in their expanded dropdown; custom list surfaces retain
-their tag and receive `model`, `router`, `headless`, and `sidebar-dropdown` attrs.
+Sidebar children describe routes. Table dropdowns use compact lists; custom list
+surfaces retain their tag with `model`, `router`, `headless`, `sidebar-dropdown`.
 
 ```html
 <ntx-sidebar router="main" brand="Tracker">
@@ -140,18 +137,33 @@ their tag and receive `model`, `router`, `headless`, and `sidebar-dropdown` attr
 </ntx-sidebar>
 ```
 
-Import sidebar, table, profile and theme-button modules along with the app router.
-`sidebar-label` changes navigation copy, not model identity. Dropdown record
-anchors use `#Model/id/@`; selected state recognizes legacy forms too. The
-sidebar-specific link renderer owns truncated-label hover/focus tooltips and CSS.
-Brand navigation resets to home. Plain `#profile` links normalize to app route
-`@profile`; explicit `#@profile` remains explicit.
+`sidebar-label` sets link text. Record links use `#Model/id/@`; the brand resets
+navigation to home. Topbar uses `slot="nav"` for navigation
+and `slot="user-menu"` for [theme controls](../../packages/n3tx-ui/docs/styling.md).
+Register icons with `registerIcons({...})` from `/utils/icon-resolver.js`.
+Registry SVG must be trusted; unknown tokens may display as text.
 
-Topbar navigation is supplied through `slot="nav"`; theme controls use
-`slot="user-menu"`. See [theme setup](../../packages/n3tx-ui/docs/styling.md).
-Shared icon lookup keys are registered through `registerIcons({...})` from
-`/utils/icon-resolver.js`. Registry SVG is trusted markup; do not register
-user-supplied SVG. Unknown tokens can display as text rather than an icon.
+## Modal API
+
+Import `{ NTTModal }` from `/components/ntx-modal.js`.
+
+| Surface | Contract |
+|---|---|
+| `NTTModal.open({title='Modal', showFooter=true, submitLabel='Create', cancelLabel='Cancel'}={})` | Appends modal, returns instance |
+| `modal.body` | Content container; append DOM nodes here |
+| `onSubmit`, `onCancel` | Footer callbacks; onSubmit must explicitly close after success; onCancel runs only for footer Cancel |
+| `close(reason='cancel')` | Removes modal after exit, restores scroll/focus; reasons include submit/cancel/backdrop/escape |
+| `modal-close` | Listen on modal itself; non-bubbling event with `detail={reason}` after removal |
+| `NTTModal.prompt(config={})` | Opens modal; Promise resolves `{reason}` on close |
+
+```javascript
+import { NTTModal } from '/components/ntx-modal.js';
+const modal = NTTModal.open({title: 'Details', showFooter: false});
+modal.body.textContent = 'Record details';
+```
+
+Use trusted titles and footer labels because the modal interpolates them into HTML.
+Escape, backdrop and X dismiss the dialog. Provide Tab containment in the app.
 
 ## Verification references
 

@@ -1,93 +1,163 @@
 # Canonical TTX agent history
 
+Save `result["ttx_ref"]` after a turn. To continue, reload that exact URL with
+`Agent.get_history(..., action="update")` and pass the returned TTX to
+`target.agentic`. Register only `n3tx_threads.TTX` for history storage.
+
 ## One storage and policy owner
 
-Only `n3tx_threads.TTX` is registered. `n3tx_agents.history` owns
-`HISTORY_CODEC = 'pydantic-ai/v1'`, agent-root policy and full SDK decoding.
-`Thread`, `TXRecord`, their modules and `NotesMixin` are retired without aliases.
-The separate `n3tx_threads.Thread` remains User-chat content, not agent storage.
+Import `Agent` from `n3tx_agents.agent`.
 
-Trusted server creation marks an agent root with `meta.agent_history=True` and
-an explicitly present `data.scope`, containing a canonical local Ref or None.
-`user_owner` is caller attribution; source is the active TTX, else `users/id`,
-else Matrix for genuinely internal calls. Target is the actual executing actor.
-No Account or fake business scope is synthesized.
+| Signature | Contract |
+|---|---|
+| `Agent.create_history(target, *, user, scope: Ref \| None = None) -> TTX` | Create declared root for the actual executing actor |
+| `Agent.get_history(ttx_ref: str, *, user, action="read") -> TTX` | Require an exact canonical local `/TTX/<id>` URL, reload and authorize |
+| `Agent.authorize_history(ttx: TTX, *, user, action="read", scope=None) -> TTX` | Reload root and authorize; non-null scope asserts equality |
+| `Agent.chat_history(ttx: TTX) -> list` | Decode active SDK records; caller must authorize first |
 
-```python
-owner = Agent.create_history(target, user=caller, scope=None)
-owner = Agent.get_history(ttx_ref, user=caller, action='read')
-owner = Agent.authorize_history(owner, user=caller, action='update')
+An agent root has protected `meta.agent_history=True`, explicitly present
+`data.scope` (canonical local Ref or `None`) and `user_owner` attribution.
+Creation uses the active TTX as source, otherwise `users/<caller-id>`, otherwise
+Matrix for internal calls. No business scope is inferred.
+
+```text
+Turn 1 -> result["ttx_ref"]
+            ↓
+          Agent.get_history(url, user=caller, action="update")
+            ├─ find active ID or, on miss, try archived ID
+            └─ validate root and authorize caller -> owner
+
+Turn 2 -> agentic(..., ttx=owner, user=caller) -> recheck access
 ```
 
-Every policy call freshly reloads the root and checks its declaration/scope
-presence before applying native `OWNER | ROLE('admin')`. None callers retain
-trusted native semantics. Generic TTX policy and owner-only User DM privacy are
-unchanged. Generic mutation must not change the declaration, owner or binding.
+`get_history` and `authorize_history` both use this active-first lookup.
+They validate the saved declaration and scope and apply
+`OWNER | ROLE("admin")` for `read`, `update`, `delete` and `list`. Reserve
+`user=None` for trusted internal calls. Protect the declaration, owner and scope
+from generic edits. This admin grant excludes User DMs.
 
-History policy never depends on business-row existence or business update
-permission. Execution independently requires callee AGENTIC admission and fresh
-application guards. A non-null supplied scope asserts exact equality, never
-rebinding. An application requiring explicit null equality compares
-`owner.data['scope']` itself. Scope is never inferred from routing.
+Scope binds a conversation to a reference without granting business access.
+History policy still applies after deletion of the source row. A non-null
+scope must match the saved value. Passing `None` skips that comparison;
+check `owner.data["scope"] is None` to require an unscoped root. Recheck
+[execution permission](mixin.md#execution-and-caller-boundaries) on each turn.
 
 ## Native execution
 
+| Signature | Purpose |
+|---|---|
+| `await Agent.invoke(target, call: CallConfig, *, ttx: TTX) -> dict` | Matrix AGENTIC invocation; error TX raises MethodError |
+| `Agent.invoke_stream(target, call: CallConfig, *, ttx: TTX)` | Async iterator of application events through Matrix |
+| `await Agent.prepare(target, call: CallConfig, *, ttx: TTX) -> PreparedCall` | Authorize, decode history, resolve provider and tools |
+| `await Agent.run(prepared: PreparedCall, task: str) -> dict` | Execute one SDK loop |
+| `Agent.run_stream(prepared: PreparedCall, task: str)` | SDK streaming iterator |
+
+Runtime containers are imported from `n3tx_agents.agent`:
+
+| Type | Fields |
+|---|---|
+| `CallConfig` (frozen dataclass) | Required `task`, `prompt`, `tools`, `user`, `constraints`; optional `result_type=None`, `llm=None`, `has_llm_override=False`, `scope=None` |
+| `PreparedCall` (frozen dataclass) | `root`, `agent_addr`, `message_history`, `ai_agent`, `deps`, `usage_limits`, `ttx` |
+| `AgentDeps` | `user`, `agent_addr`, mandatory `ttx` |
+
+`CallConfig.runtime_args()` forwards runtime options, including `llm` only when
+`has_llm_override` is true. Configuration stays in task-local Python state and
+is never command metadata or persisted evidence.
+
+Inside an async action, with a trusted `caller`, initialized Matrix, registered
+target and TTX storage, and an explicit AGENTIC AccessRule on the target:
+
 ```python
-owner = Agent.create_history(target, user=caller, scope=scope)
+from n3tx_agents.agent import Agent
+
+owner = Agent.create_history(target, user=caller, scope=None)
 call = target.run_config(
-    'Summarize', user=caller, scope=scope, llm='test', tools=[],
-    constraints={'tool_retries': 0, 'output_retries': 0},
+    "Summarize", user=caller, llm="test", tools=[],
+    constraints={"max_iterations": 2, "tool_retries": 0, "output_retries": 0},
 )
 result = await Agent.invoke(target, call, ttx=owner)
-assert result['ttx_ref']
+owner = Agent.get_history(result["ttx_ref"], user=caller, action="update")
+continued = await target.agentic("Continue", ttx=owner, user=caller,
+                                llm="test", tools=[])
 ```
 
-This fragment assumes registered disposable storage and an initialized Matrix.
-The callee must deliberately declare an AGENTIC AccessRule. Importing the mixin
-or configuring a stored agent does not grant execution.
+For a new conversation, `agentic(..., ttx=None)` handles root creation and
+invocation together. Matrix calls the target's guarded `run` or `run_stream`.
 
-`agentic(..., ttx=None)` creates a new authorized root; a supplied TTX resumes
-that exact owner. Both route through Matrix. The handler calls guarded
-`target.run`, not recursive `target.agentic`, preserving application save logic.
-`Agent.invoke` carries the backend-selected CallConfig in task-local Python state
-and checks target, caller, task and scope agreement at the handler. Provider,
-tools, output type and retry controls never enter command data or metadata.
-Raw native commands resolve model-owned policy and ignore a body `user`.
+A raw AGENTIC command requires a nonblank `task` and canonical `ttx_ref`.
+Optional fields are a positive instance `id`, nullable `scope` and boolean
+`stream` (default false). Body `user` is ignored; other fields are rejected.
+The target resolves policy unless a trusted `CallConfig` matches the target,
+root, task, caller and scope.
 
-Preparation requires `ttx`; AgentDeps and PreparedCall require it too. Results
-contain `ttx_ref`, never numeric history identifiers or JSON-string wrappers.
-Trusted `prepare/run` remains an internal engine seam, not an ingress grant.
+Results and event shapes are defined in the [mixin reference](mixin.md).
+`prepare/run` are trusted engine seams rather than ingress authorization.
 
 ## SDK evidence and capture
 
-Finalized messages are dumped with ModelMessagesTypeAdapter into full raw JSON
-dictionaries, tagged with HISTORY_CODEC and attached to their owner. Decoding
-selects direct incoming codec records in insertion-ID order, including archived
-evidence. Non-codec operations are ignored; malformed codec content raises.
-Provider context is repaired only in memory; stored evidence remains unchanged.
-An uncertain append stops later checkpoint attempts without replay.
+Each checkpoint uses `ModelMessagesTypeAdapter` to serialize newly finalized
+SDK messages to full JSON dictionaries. `ATTACH` saves them under the root
+with `meta.codec="pydantic-ai/v1"`. Even for an archived root, `chat_history`
+decodes only **active direct incoming** rows with that codec, in ascending
+row-ID order. For example, after authorizing root 40:
 
-`ThreadedMixin` captures only explicitly declared root actions or nested
-participating destinations. `current_execution: ContextVar[TTX | None]` scopes
-native execution. Agent commands reuse their authorized root. Other operations
-save fresh child frames sourced from the current TTX; replies attach RETURN
-evidence. Agent RETURN records are saved after guarded run completes. SDK tools
-use the active TTX as source through unchanged Matrix request/stream routing.
-Authentication/schema operations and credential/runtime metadata are excluded.
-No UUID deduplication or inferred historical ancestry is added.
+```text
+Stored row -> target   Content        Agent.chat_history(owner)
+41 -> ttx/40           active SDK     decode first
+42 -> ttx/40           archived SDK   skip
+43 -> ttx/40           RETURN         skip (no SDK codec)
+44 -> ttx/41           active SDK     skip (indirect)
+45 -> ttx/40           active SDK     decode second
+```
 
-Native streaming uses the same journal and Matrix path. Explicit early SDK
-stream close remains unsupported; cancellation does not roll back tools.
-Same-owner turn serialization and business/history atomicity remain caller-owned.
+Malformed matching data raises. Provider-context repairs affect only a
+detached copy.
+
+If an append is uncertain, earlier rows remain and checkpointing stops for
+that run. The failure is logged, but inference can still succeed. Check stored
+history before assuming a complete turn. Never replay provider or tool calls
+to fill a gap.
+
+Execution capture is explicit:
+
+```python
+from n3tx_agents.threaded_mixin import ThreadedMixin
+from n3tx_actors.models.actor_model import ActorModel
+
+class Worker(ThreadedMixin, ActorModel):
+    __thread_roots__ = frozenset({"process"})
+    # Define the exposed process action and its authorization here.
+```
+
+`current_execution: ContextVar[TTX | None]` carries the active saved frame and
+restores the parent context after dispatch. Declared root actions and nested
+participating destinations create frames before execution; agent commands reuse
+their authorized root. Nested frames and SDK tool TXs use the active TTX source.
+Final replies attach RETURN evidence; agent RETURN is recorded after guarded
+execution and omits the separately journaled SDK message list.
+
+```text
+current_execution during a nested captured action
+  outer frame A -> invoke participating destination
+                    └─ save frame B (source ttx/<A>)
+                         └─ run with B active -> attach RETURN to B
+  restore A <────────────── leave nested dispatch
+```
+
+`await invoke_threaded(model, method, arguments, *, user) -> TX` bridges an
+already-authorized HTTP action into Matrix; it removes body `user` and supplies
+trusted caller metadata. Matrix/TTX, schema/login/register traffic, errors and
+response messages are excluded from new capture. Capture keeps correlation,
+stream, error and kind metadata; RETURN adds `reply_name` for domain replies.
+Never compose capture onto credential-bearing actors:
+ordinary action arguments and results are recorded.
+
+Serialize concurrent turns on one root and coordinate business writes
+separately. Capture neither deduplicates UUIDs nor derives ancestry or access
+from graph links. Consume SDK streams to completion: early close is unsupported
+and can leave partial history. Cancellation leaves completed tool effects intact.
 
 ## Cutover boundary
 
-This source does not read or convert old tables. The consuming application must
-refuse unconverted storage before registration and perform its approved offline
-conversion. No runtime import, numeric lookup or dual write is retained.
-
-## Changelog
-
-- 2026-11-11: Replace intermediate opt-in behavior with one canonical policy,
-  TTX-only SDK state, native Matrix invocation and execution-tree capture.
-- 2026-11-11: Document the intermediate explicit TTX path and native example.
+See the [package cutover contract](../README.md#cutover-boundary) before using
+existing storage.

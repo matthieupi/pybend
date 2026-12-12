@@ -1,50 +1,32 @@
 # n3tx-actors
 
-Actor/TX/Matrix messaging, the ActorModel bridge, and protocol adapters for N3TX.
-The backend package depends on `n3tx-core`; it does not require `n3tx-agents`.
-See [dependency metadata](pyproject.toml) for supported versions.
+Install `n3tx-actors` with [Python 3.10+ and core](pyproject.toml).
+Start with the [local request example](../../docs/ACTORS.md#runnable-local-messaging-example)
+to try dispatch without a server.
 
-Install `n3tx-actors` in your application environment (Python 3.10+), then run
-the [local messaging example](../../docs/ACTORS.md#runnable-local-messaging-example).
-It needs no database or server.
-
-## Integration choice
-
-| Need | Use |
-|---|---|
-| Schema/storage/HTTP only | Core ProtoModel and direct routes |
-| Models callable through internal TX | ActorModel; direct HTTP remains an option |
-| Generated HTTP requests traversing Matrix | ActorModel plus `routing='actor'` |
-| Wrap a local non-model service | ActorProxy |
-| Call an HTTP(S) model identity | ActorModel.ref / RemoteRef and RemoteMatrix |
-
-Factory, builder and raw setup are construction APIs, not routing modes.
-For application setup prefer core's
-[bootstrap guide](../n3tx-core/docs/app-bootstrap.md); manual adapter wiring is
-an advanced integration choice, not a prerequisite for ordinary actor HTTP.
-
-```text
-TX -> Matrix -> ActorModel -> native schema / CRUD / exposed method
-        |
-        +----> configured outbound adapter
+```python
+from n3tx_actors import Actor, TX, Matrix, matrix, ActorProxy
+from n3tx_actors.models.actor_model import ActorModel
 ```
 
-## Reference
+For a storable `Ticket(ActorModel)` with `__tablename__ = "tickets"`:
 
-| Guide | Owns |
+```text
+Declare Ticket  -> current root (normally matrix) -> children["tickets"]
+Register Ticket -> storage backend -> tickets table
+
+GET TX -> target="tickets" selects the class -> data.id=7 selects the row
+```
+
+Class registration is automatic by default. Register storage separately through
+[bootstrap](../n3tx-core/docs/app-bootstrap.md). Choose `routing="actor"` when
+generated HTTP requests should travel through Matrix.
+
+| Guide | Purpose |
 |---|---|
 | [Messaging](docs/actor-messaging.md) | TX, Actor, Matrix, ActorProxy |
-| [ActorModel](docs/actor-model.md) | CRUD/action dispatch and authorization boundaries |
+| [ActorModel](docs/actor-model.md) | CRUD/actions, authorization and caller contracts |
 | [Interceptors](docs/interceptors.md) | `use()` chains |
-| [Adapters](docs/network-adapters.md) | Protocol-specific behavior and remote refs |
+| [Adapters](docs/network-adapters.md) | HTTP, WS, MCP, AP and RemoteRef |
 
-The package exports `Actor`, `TX`, `Matrix`, `matrix`, `ActorProxy`.
-Import ActorModel from `n3tx_actors.models.actor_model` and adapters from their
-`n3tx_actors.api` modules. The module-level Matrix supports class auto-registration,
-but storage registration is still required for persistent model operations.
-
-**Security:** Matrix is an internal trust boundary, not an authenticated ingress.
-Missing caller context can bypass handler policy; list filters and method caller
-injection differ by path. WS lifecycle broadcasts are not per-user filtered,
-and stock MCP/AP ingress is not equivalent to generated HTTP authorization.
-Review the adapter reference before enabling these protocols.
+Check each adapter's caller and authorization rules before exposing it.

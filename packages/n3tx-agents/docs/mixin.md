@@ -1,63 +1,133 @@
 # AgentMixin reference
 
-Import `n3tx_agents` before declaring `__agent__`. ProtoModel injects the native
-mixin at class construction. It creates no unrestricted HTTP execution endpoint.
+Import `n3tx_agents` first. Set `__agent__ = True` or a nonempty policy dict
+on an ActorModel. Call `await target.agentic("Summarize", user=caller)` on
+the class for schema context or a record to include its values. Configure
+[execution access](#execution-and-caller-boundaries) before either call.
 
 ## Policy and execution
 
-`ctx()` projects the llm schema and optional current-instance data. `tools()`
-selects self, local list neighbors and configured tool addresses, deduplicated in
-order. Neither context projection nor discovery authorizes access or redacts all
-instance data; review sensitive fields before provider disclosure.
+| Bound signature | Result / purpose |
+|---|---|
+| `ctx() -> str` | LLM schema, model prompt prefix and optional instance `model_dump()` |
+| `tools() -> list` | Ordered unique self, local list-neighbor and configured actor addresses |
+| `run_config(task: str, **kwargs) -> CallConfig` | Resolve trusted runtime policy |
+| `await agentic(task: str, *, ttx: TTX \| None = None, **kwargs) -> dict` | Authorize/create history and invoke Matrix |
+| `agentic_stream(task: str, *, ttx: TTX \| None = None, **kwargs)` | Async application-event iterator through Matrix |
+| `await run(task, prompt, tools, user=None, constraints=None, result_type=None, scope=None, *, ttx: TTX, **kwargs) -> dict` | Trusted preparation/SDK seam |
+| `run_stream(task, prompt, tools, user=None, constraints=None, result_type=None, scope=None, *, ttx: TTX, **kwargs)` | Trusted SDK event iterator |
 
-`run_config(task, **kwargs)` resolves trusted Python configuration:
+`run_config` and `agentic`/`agentic_stream` accept only `prompt`, `tools`, `user`,
+`constraints`, `result_type`, `llm`, `scope` as extra options. `run`/`run_stream`
+accept only `llm` in `kwargs`. Unknown options raise TypeError.
 
-| Input | Resolution |
-| --- | --- |
-| Prompt | Truthy call prompt, otherwise ctx with optional model prefix |
-| Tools | Explicit tools including [], otherwise model discovery |
-| Constraints | Global defaults, model constraints, then call constraints |
-| LLM | Explicit override, otherwise model/target/global configuration |
-| Output | Truthy explicit result_type, otherwise model configuration |
-| Caller/scope | Trusted call inputs; nullable scope is never inferred |
+| Setting | Resolution |
+|---|---|
+| Prompt | Truthy call override, otherwise `ctx()`; model `prompt` prefixes context |
+| Tools | Explicit list, including `[]`; otherwise `tools()` |
+| Model tool selection | `self_tools=True`, `neighbors=True` by default; append model `tools` |
+| Constraints | `config.AGENT_DEFAULTS["constraints"]`, model constraints, call constraints |
+| LLM | Explicit call override; otherwise model `llm`, target `llm`, global default |
+| Output type | Truthy call `result_type`, otherwise model `result_type` |
+| Caller/scope | Call inputs; scope is not inferred |
 
-`agentic(task, *, ttx=None, **kwargs)` checks explicit callee AGENTIC policy,
-creates or authorizes the root, resolves policy and calls Agent.invoke. Matrix
-AGENTIC rechecks policy and owner, then invokes guarded target.run. Applications
-retain fresh business checks and whole-save behavior in that seam.
+`max_iterations` sets the SDK model-request limit when truthy.
+`tool_retries` and `output_retries` set SDK retry bounds, preserving zero.
+These are not cost, token or elapsed-time budgets. `llm="test"` uses TestModel
+with no tool calls; `ollama:<model>` uses `OLLAMA_BASE_URL`; other strings or
+SDK model objects pass to Pydantic AI. A missing model raises.
 
-`run(..., *, ttx, **kwargs)` prepares and executes the single SDK loop. It is
-trusted internal execution, not an ingress access gate. CallConfig has no numeric
-history ID; PreparedCall and AgentDeps require canonical TTX state.
+Review instance values as well as tools before disclosure: schema cleanup
+leaves the instance dump unfiltered by caller permissions.
+
+### Execution and caller boundaries
+
+`__access__["AGENTIC"]` must be an explicit native AccessRule; a wildcard rule
+alone does not enable execution. Admission occurs before context/provider
+preparation, and Matrix rechecks it. History uses the separate
+[root policy](ttx-history.md#one-storage-and-policy-owner).
 
 ```text
-agentic -> run_config -> Agent.invoke -> Matrix AGENTIC -> guarded run
-                                                            |
-                                                     prepare -> SDK run
+target.agentic(task, user=caller) -> check callee AGENTIC rule
+  ├─ no ttx -> create history root
+  └─ ttx supplied -> reload and authorize update, check asserted scope
+
+After admission: run_config -> Agent.invoke -> Matrix AGENTIC
+                                                 ↓
+                            recheck caller, root and execution policy
+                                                 ↓
+                            guarded target.run -> prepare -> SDK loop
 ```
 
-Results are `{answer, usage, messages, message_count, ttx_ref}`. The message list
-contains raw loaded SDK objects followed by newly finalized objects; the SDK gets
-a separately repaired copy. Structured output remains structured. Persistence
-uses full codec-tagged JSON dictionaries, not stringified SDK objects.
+Override `run` and `run_stream` to recheck business rules and save results.
+Keep both internal. Use authenticated metadata for `user`; body identities
+are ignored. Reserve `user=None` for trusted code. Matrix carries runtime
+options in task-local `CallConfig`; clients cannot set the prompt, provider,
+tools, output type or retries in a raw AGENTIC command.
 
-`max_iterations` limits model requests. `tool_retries` and `output_retries`
-preserve backend-selected SDK retry bounds, including zero. No spend ceiling,
-execution replay or transactional rollback is added.
+The nonstream result is:
+
+```text
+{answer, usage: {input_tokens, output_tokens, requests},
+ messages: [SDK objects...], message_count, ttx_ref}
+```
+
+`answer` retains the structured SDK output. `messages` contains the raw loaded
+history followed by newly finalized messages; only the SDK's working copy is
+repaired. See [history](ttx-history.md) for persistence and continuation.
+
+## Generate
+
+`await Model.GENERATE(data, instructions=None, tools=None, user=None)` extracts
+and saves one record. With direct HTTP, POST to `/<table>/generate` or
+`/<ClassName>/generate`. For Matrix, send `GENERATE` to the class with the
+same fields in `tx.data`. Both inject `user` from trusted caller metadata.
+
+```json
+{"data":{"name":"Ada"},"instructions":"Use only the supplied facts","tools":[]}
+```
+
+Only `data` is required: text or a JSON object. `instructions` appends text
+to the extraction prompt. `tools` defaults to no tools; supply a list of
+addresses from `Model.tools()` to opt in. Omit unused options rather than
+sending null. Actor HTTP's [argument parser](../../n3tx-actors/docs/network-adapters.md#networkapi)
+can reject the `data` union before dispatch; use direct HTTP or native TX.
+
+Require authentication, AGENTIC and CREATE permission.
+
+```text
+GENERATE(data, instructions, tools) + trusted caller
+  ├─ tools omitted or [] -> disable tools
+  └─ tools supplied -> reject any address outside Model.tools()
+
+JSON-encode data -> agentic(task, result_type=Model | None)
+                      ├─ None  -> 422, no CREATE
+                      └─ Model -> explicitly set fields except id
+                                    ↓
+                                  Matrix CREATE as caller -> response or error
+```
+
+Check [raw write protections](../../n3tx-actors/docs/actor-model.md#caller-arguments-and-protected-fields)
+before enabling this action. Inference can succeed even if persistence fails.
+
+Direct HTTP returns 403 for missing callers, 400 for unapproved tools or
+missing/null inputs, and 422 for invalid unions, typed lists or insufficient
+evidence. A native `Matrix.request` can raise `MethodError` during async
+dispatch; handle exceptions as well as error replies.
 
 ## Streaming
 
-`agentic_stream(..., ttx=None)` performs the same admission and Matrix routing;
-guarded `run_stream(..., *, ttx)` uses native SDK streaming. Class calls do not
-construct an instance merely to stream. Events retain text/thinking/tool/done/
-error semantics; done carries ttx_ref.
+Events are `{name, data, meta}`; `meta` contains `stream=True` and increasing
+`seq`. `done` adds `stream_end=True`; `error` adds `error=True`.
 
-Explicit early SDK stream close is unsupported and may leave incomplete
-history. Normal completion, cancellation and business-effect rollback are
-distinct concerns. See [history and capture](ttx-history.md).
+| Name | Data |
+|---|---|
+| `text`, `thinking` | `{text}` |
+| `tool_call` | `{tool, args, call_id}` |
+| `tool_result` | `{tool, result: str, call_id}` |
+| `done` | `{answer: str, usage, tool_calls, ttx_ref}` |
+| `error` | `{message, code}` |
 
-## Changelog
-
-- 2026-11-11: Document mandatory TTX, Matrix invocation and guarded run ownership.
-- 2026-11-06: Document the then-legacy optional creation scope and owner policy.
-- 2026-11-04: Document the historical earlier TTX integration.
+Read `done.data.answer` as a string even for structured output. ActorModel
+wraps events in TX chunks and ends the transport after iteration. HTTP adds
+SSE framing. See [checkpoints and cancellation](ttx-history.md#sdk-evidence-and-capture).

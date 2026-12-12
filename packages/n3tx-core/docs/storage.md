@@ -1,201 +1,149 @@
 # Storage Layer
 
-Part of [n3tx-core](../README.md). Storage owns persistence and hydration, not
-HTTP authorization. See [Models](../../../docs/MODELS.md) for declarations and
-[Operations](../../../docs/OPERATIONS.md) for deployment procedure.
+Pass `storage='sqlite:///app.db'` to `create_app` for a local file. **By default,
+registration can drop columns.** For an existing database, review
+[migration modes](#migrations) and [backup steps](../../../docs/OPERATIONS.md#migrations)
+before starting the app.
 
 ## Architecture
 
-```text
-ProtoModel + injected StorableMixin
-    -> validated model/patch -> AbstractStorage -> SQLite
-    <- hydrated model       <- rows + JSON columns
-```
-
-`register_model(Model, storage=backend)` attaches storage and creates/migrates
-the table by default. Factory/builder registration uses the same machinery.
-An explicit `SQLiteStorage(auto_migrate=False)` creates absent model tables but
-only validates existing ones, as described below.
+`register_model(Model, storage=backend)` attaches the backend and prepares the
+table. Use [model CRUD](../../../docs/MODELS.md#storablemixin) for writes:
+`StorableMixin.update` validates the merged model. Raw storage bypasses that
+validation. Neither Python path runs route policy.
 
 ## Interface
 
-The current AbstractStorage contract is in
-`n3tx_core.storage.abstract_storage`. Implement all six operations, including
-optional filter/pagination/population inputs. Verify those semantics before
-substituting a backend; sharing an interface does not prove parity.
+To supply another backend, implement `n3tx_core.storage.abstract_storage.AbstractStorage`:
 
-```python
+```text
 create_table(self, model_class)
 create(self, model_class, data)
-list(self, model_class, sql_filter=None, limit=None, offset=None, populate=None, ids=None, *, order_asc=None, order_desc=None)
-get(self, model_class, id_=None, as_dict=False, populate=None)
+list(self, model_class, sql_filter=None, limit=None, offset=None,
+     populate=None, ids=None, *, order_asc=None, order_desc=None)
+get(self, model_class, id_=None, as_dict=False, populate=None, **kwargs)
 update(self, model_class, id_, data)
 delete(self, model_class, id_)
 ```
 
-These are signature summaries; concrete SQLite's get/update/delete parameter is
-named `id`. Pass it positionally through the model API.
+Pass IDs positionally: SQLite calls the argument `id`. Its `create` returns
+an instance, `get` returns an instance, dictionary or `None`, and `list` uses
+the [page contract](#pagination-response-shape). Storage `update` and `delete`
+write without returning a model. The model layer reloads after an update.
 
 ### SQLiteStorage Internals
 
-```python
-SQLiteStorage(
-    database='database.db', pool_size=4, reference_resolver=None,
-    auto_migrate=True,
-)
+```text
+SQLiteStorage(database='database.db', pool_size=4, reference_resolver=None,
+              *, auto_migrate=True)
 ```
 
-`auto_migrate` is a keyword-only Boolean, defaulting to True. Storage uses pooled
-connections with `check_same_thread=False`, WAL and a 5000 ms busy timeout.
-The timeout waits for locks; it does **not** prevent lock errors or make
-read-modify-write operations atomic. SQLite still serializes writers.
+| Property | Contract |
+|---|---|
+| Connections | Pooled, `check_same_thread=False`, WAL, 5000 ms busy timeout |
+| Concurrency | SQLite single-writer behavior; timeout can still end in lock errors |
+| Failure cleanup | Pool return does not roll back an open transaction after an exception |
+| Test storage | File-backed temporary database; separate `:memory:` connections may see different stores |
+| Identifiers | `^[a-zA-Z_][a-zA-Z0-9_]*$`; values are bound parameters |
+| `auto_migrate` | Keyword-only Boolean controlling model registration, detailed below |
 
-Use a file-backed temporary database in tests. Separate migration/pool
-connections to `:memory:` can see different databases. Table/column identifiers
-must match `^[a-zA-Z_][a-zA-Z0-9_]*$`; values use parameter binding. Application
-SQL filters and model identifiers must remain trusted inputs.
-
-The legacy JSONStorage class implements old `get_all`/`get_by_id` names rather
-than current abstract `list`/`get`; it cannot currently be instantiated as a
-complete backend. Do not present it as a drop-in alternative to SQLite.
+After an uncertain write, verify the stored state before retrying. Keep raw
+SQL filters and identifiers under application control.
 
 ### StorableMixin CRUD
 
-Given a registered Product model (reference fragments):
+With the [example Product](../../../examples/core/models/product.py) registered:
 
 ```python
 saved = Product.create(Product(name='Widget', price=9.99))
-product = Product.get(saved.id)
-rows = Product.list()
-page = Product.list(limit=20, offset=0)
-selected = Product.list(ids=[1, 2])
-filtered = Product.list(sql_filter=('price > ?', [10]))
-matching = Product.list(
+page = Product.list(
     where={'name__contains': 'Widget', 'price__lt': 100},
     order_asc='name', limit=20,
 )
-ordered = Product.list(order_asc='price', limit=20, offset=0)
 updated = Product.update(saved.id, {'price': 19.99})
 Product.delete(saved.id)
 ```
 
-`create` expects an instance with `_storage_dict`, not a bare dictionary.
-`save()` creates when ID is falsey and updates otherwise. `get(as_dict=True)`
-returns storage-oriented data; `model_response()` is the response boundary.
-Direct Python operations are trusted and do not apply route policy.
+Use `Product.get(saved.id, as_dict=True)` for storage data before deletion,
+or `updated.model_response()` for an enriched response. `list(ids=[1, 2])`
+selects IDs. With `sql_filter=('price > ?', [10])`, the mixin combines that
+trusted condition and the public `where` with AND before calling the backend.
 
-`list(where=...)` accepts ANDed model-field conditions: equality, `__lt`,
-`__gt`, `__lte`, `__gte`, `__ne`, `__in`, and `__contains`. The shared
-`utils.where.compile_where` validates field identifiers and declared model
-fields, binds scalar values, and combines caller conditions with the trusted
-`sql_filter`. Storage still receives only the existing SQL predicate contract.
-The reserved `$or` key accepts a nonempty array of nonempty condition objects.
-Each branch is validated and parenthesized; sibling fields still AND with the
-whole OR group, and authorization remains outside it. Nesting is limited to
-eight levels. Date/datetime values use the model annotation and native SQLite
-ISO representation for binding, without UTC normalization or timezone-aware
-SQL comparisons. Mixed-offset temporal ordering is not guaranteed.
-Contains uses literal, case-sensitive SQLite `instr`; `%` and `_` are ordinary
-characters. Membership requires a list/tuple; an empty one matches nothing.
-Equality/inequality with `None` uses `IS NULL`/`IS NOT NULL`.
-Invalid field names, operators, value shapes, and non-finite/out-of-range
-numbers raise `ValueError`. No nested fields or raw SQL are accepted in `where`.
-Caller filtering and ordering reject private/dunder names, methods, undeclared
-aliases, hidden and excluded fields (including conditional exclusion).
-Write-protected readable fields remain filterable and sortable; query selection
-does not grant write access or bypass row policies.
-Contains requires a text annotation, not a numeric or JSON-backed field.
-This protects selection from hidden-field probes; it is not response redaction
-or model-value coercion. Trusted authorization `Where` rules may still reference
-hidden/excluded fields, but cannot bypass identifier validation.
+Shared [predicate syntax](../../../docs/API_CRUD_ENDPOINTS.md#list-resources)
+supports comparisons, membership, literal text contains and `$or`/`$and`.
+Invalid names/operators/values or non-finite/out-of-range numbers raise ValueError.
+Public predicates/order reject hidden/excluded/private fields; readable protected
+fields remain queryable. Trusted Where policy may use hidden/excluded fields.
+Date/datetime bindings use native ISO representation without UTC normalization;
+mixed-offset ordering is not guaranteed.
 
 ### Update Boundary Contract
 
-`Model.update(id, patch)` and `instance.update(patch)` canonicalize input aliases,
-strip identity metadata, merge with current state and validate through the
-original model. Only supplied keys are persisted. An instance call may use its
-in-memory state; it is not guaranteed to refetch before validation.
+```text
+Source of current values
+  ├─ Model.update(id, patch) → load row (missing → return None)
+  └─ instance.update(patch) → use saved instance (may be stale)
 
-| Input | Behavior |
+Resolve aliases → strip identity metadata
+  ├─ empty patch → return current instance
+  └─ merge with current values → validate whole model
+      └─ select supplied fields → storage.update → reload
+```
+
+Pass a dictionary or a Pydantic model (only set fields).
+Use the returned instance.
+
+| Input | Result |
 |---|---|
-| Omitted field | Unchanged |
-| Supplied collection/dict | Whole-field replacement |
-| Empty list/dict | Clears field if valid |
-| Duplicate alias/canonical key | Rejected as ambiguous |
-| Invalid local list child | Update rejects unresolved/shortened list |
-| Empty patch | Returns current entity without a write |
+| Omitted field | Unchanged, even if a validator derives a new value |
+| List/dict | Whole-field replacement; empty clears if valid |
+| Alias plus canonical key | Ambiguity rejected |
+| Unresolved local list child | Reject rather than persist a shortened list |
+| Empty patch | Current entity, no write |
 
-Model validators can inspect complete merged state. Changes they derive in
-omitted fields are not written automatically. Verify persisted invariants after
-update. Generated HTTP additionally strips protected fields; trusted Python
-update does not provide that protection.
-
-No optimistic version check or transaction spans read/validation/write. Domain
-actions can centralize append/remove/toggle behavior, but still race unless
-their implementation explicitly addresses concurrency. Multiple model saves are
-not one transaction merely because they occur in one method.
+Generated HTTP adds [protected-field and patch-policy checks](../../../docs/API_CRUD_ENDPOINTS.md#update-resource);
+trusted Python updates do not. Read/validate/write has no optimistic version
+check or spanning transaction. Saves and domain append/remove/toggle actions are
+last-write-wins unless the application supplies concurrency control.
 
 ### Pagination Response Shape
 
-SQLite validates supplied `limit` and `offset` before opening a connection:
-each must be an integer from zero through `2**63 - 1`, or omitted/None.
-Booleans, strings, floats, negatives and oversized integers raise `ValueError`.
-Internal `limit=0` count probes remain supported; generated HTTP retains its
-separate limit1–100 constraint. Native HTTP/actor adapters map invalid storage
-pagination to422. Offsets above the former application32-bit cap remain valid.
+`limit`/`offset` accept integer 0–`2**63-1` or None. Boolean, string, float,
+negative/oversized values raise ValueError before connection acquisition.
+Internal `limit=0` count probes work; HTTP separately restricts limit to 1–100
+and maps invalid pagination to 422.
 
-Without limit, `list()` returns model instances in a list. With limit it returns
-`{'data': [instances], 'meta': {'total', 'limit', 'offset', 'has_more'}}`.
-HTTP serialization turns instances into response dictionaries. Count and page
-selection are not a stable snapshot under concurrent writes.
+Without `limit`, SQLite ignores `offset` and returns `[instances]`. A limit returns
+`{'data': [instances], 'meta': {'total': ..., 'limit': ..., 'offset': ..., 'has_more': ...}}`.
+Count and page reads are not a concurrent snapshot.
 
 ### Native list ordering
 
-`order_asc` and `order_desc` are optional keyword-only single field names, and
-are mutually exclusive. SQLite accepts only declared model fields that also
-exist as physical table columns, not properties, aliases or SQL expressions.
-Invalid names or conflicting directions raise `ValueError`; generated direct
-and actor HTTP list routes return 422. Ordering is applied after filtering and
-before limit/offset; the total count and hydration are unchanged.
-
-SQLite uses its native column comparison and NULL ordering (NULL first for
-ascending, last for descending). No secondary tie order is added. With neither
-option, the existing unspecified ordering and backend delegation are preserved.
+`order_asc`/`order_desc` are mutually exclusive, keyword-only stored field names.
+SQLite requires a declared public field and physical column. Ordering follows
+filtering and precedes pagination. Native NULL ordering applies, with no
+secondary tie order; absent order is unspecified.
 
 ### Datetime limitations
 
-Datetime values use SQLite's native adapter and Pydantic validation/serialization,
-without custom offset decoding, response normalization or UTC-overflow guards.
-UTC offsets containing seconds or fractional seconds are intentionally unsupported:
-stored values may fail hydration and JSON output may lose offset precision.
-Use ordinary minute-aligned offsets or UTC; timestamp microseconds remain supported.
+Native SQLite/Pydantic behavior supports timestamp microseconds and ordinary
+minute-aligned UTC offsets. Offsets containing seconds/fractional seconds are
+unsupported and can fail hydration or lose precision.
 
 ### JSON Field Handling
 
-Dicts and lists use TEXT columns and JSON encoding. Primitive lists, local
-list[T] ID arrays and list[Ref[T]] URL arrays share a physical representation,
-not identical semantics. `_coerce_value` uses `json.dumps(..., default=str)`;
-`_deserialize_json_fields` parses strings before model construction. Invalid JSON
-is left unchanged and may fail validation. Rich nested values can lose type
-information through string conversion. See [JSON fields](../../../docs/JSON_FIELDS.md).
-
-Legacy `''` and literal `"''"` sentinels are normalized to false for bools and
-None for supported nullable numeric fields. Nullable numeric write normalization
-also exists; valid numeric/bool strings remain for Pydantic parsing. Do not use
-this compatibility behavior as a substitute for clean inputs or a data migration.
+Dict/list TEXT uses `json.dumps(..., default=str)` and decoding before model
+construction. Invalid JSON remains unchanged and can fail validation; rich
+nested values can lose type information. [JSON design/shapes](../../../docs/JSON_FIELDS.md).
+Legacy empty-string sentinels normalize to false for bools or None for supported
+nullable numerics; numeric/bool strings otherwise use Pydantic parsing.
 
 ### Local Relationships and URL Refs
 
-Local model fields hydrate through model storage; scalar annotations have the
-[first-injection rewrite caveat](../../../docs/MODELS.md#scalar-annotation-rewriting).
-Local `list[T]` stores ordered child IDs on the parent and batch-loads children.
-Use saved children and register every target class. Ordinary reads can omit
-missing children; update validates that every supplied child resolves. Clearing
-the list does not delete child rows.
-
-Ref[T] and list[Ref[T]] contain HTTP(S) URL strings. Validation and ordinary
-unpopulated reads do not perform remote I/O. They do not accept legacy n3tx://
-addresses or treat all URLs as local IDs.
+SQLite stores `list[T]` as ordered IDs and loads children in batches. Ordinary
+reads can omit missing children. A supplied update list must resolve completely.
+For scalar rewriting, deletion and inverse links see [relationships](../../../docs/MODELS.md#references).
+Unpopulated `Ref` values stay URLs.
 
 ### Eager Loading (Populate)
 
@@ -204,33 +152,38 @@ from n3tx_core.utils.populate import parse_populate
 
 fields = parse_populate('comments.likes,tags', None)
 one_level = parse_populate(None, 1)
+# Pass populate=fields to Model.get(...) or Model.list(...).
 ```
 
-Pass the resulting spec to model get/list. HTTP uses `populate` and `depth`
-query parameters. Populated values live in `_populated` and overlay the response
-through the dump pipeline. Traversal tracks visited model names to limit cycles;
-this is not a general graph query engine.
-
-Explicit URL population uses an injected reference resolver. `Ref.hydrate`
-requires an explicit resolver context; storage without a resolver cannot fetch
-remote entities. Pointer-list population can retain per-reference errors instead
-of failing the whole parent. Verify partial results and credentials. Do not
-assume storage population carries the same caller policy as a separate HTTP read.
+HTTP accepts `populate`/`depth`. Results in `_populated` overlay response output;
+traversal tracks visited model names to limit cycles.
+URL population needs an injected reference resolver; pointer lists may retain
+per-reference errors. Population/hydration does not independently enforce every
+child's HTTP read policy or guarantee propagated caller credentials.
 
 ## Migrations
 
+```text
+SQLite model registration
+  ├─ table absent → create in either mode
+  └─ table exists → auto_migrate?
+                     ├─ True (default) → add missing / try to drop surplus
+                     └─ False → validate names and marked constraints
+                                 ├─ match → continue without table changes
+                                 └─ mismatch → stop; earlier tables can remain
+
+Explicit run_migrations() → consult _migrations → run pending files in order
+                           (independent of auto_migrate)
+```
+
 ### Default model reconciliation
 
-`SQLiteStorage(auto_migrate=True)` retains ordinary native registration behavior.
-`SQLiteMigration.create_table` creates tables. `migrate_table` adds missing columns
-and **attempts to drop orphaned columns**, including columns whose names start
-with underscores. It is not additive-only. Unmarked SQL defaults are type-based
-and may differ from application Field defaults. Type changes, renames, data
-backfills and joins-to-JSON conversion need explicit planning.
+`auto_migrate=True` creates tables, adds missing columns and attempts to drop
+columns absent from the model, including underscore-prefixed columns. Added
+columns normally get type-based defaults that can differ from `Field` defaults.
+Migrate renames, type changes, backfills and join-to-JSON conversions explicitly.
 
 ### Non-migrating model registration
-
-Pass a configured backend instance to native bootstrap or registration:
 
 ```python
 from n3tx_core.storage.sqlite_storage import SQLiteStorage
@@ -239,82 +192,66 @@ storage = SQLiteStorage('app.db', auto_migrate=False)
 # Pass storage=storage to create_app(...) or register_model(...).
 ```
 
-In this mode both `create_table` and `migrate_table`:
+With this setting, both `create_table` and `migrate_table` follow these rules:
 
-- Create an absent model table and its native relationship indexes.
-- For an existing table, compare its physical column names with the same native
-  projection used by creation, including nested-model `_id` columns and `id`.
-  Missing or surplus columns raise `ValueError` before model DDL; there is no
-  ADD, DROP, rebuild, index creation or automatic repair on an existing table.
-- Validate type, NOT NULL and literal default metadata only for the opted-in
-  fields below, through SQLite PRAGMA metadata. Unmarked types, defaults and
-  nullability are not compared. Unrelated extension tables are not inspected.
+| Table state | Behavior |
+|---|---|
+| Absent | Create table and native relationship indexes |
+| Existing | Compare exact native column names, including `id` and nested `_id` columns |
+| Missing/surplus columns | ValueError before that model's DDL |
+| Existing matching names | No ADD/DROP/rebuild/index creation or repair |
+| Marked fields below | Also compare type, NOT NULL and literal default via PRAGMA |
+| Unmarked fields / unrelated tables | No type/default/nullability or unrelated-table comparison |
 
-Ordinary false-mode registration does not initialize or replay the manual
-`_migrations` ledger. This is a schema policy, **not a read-only storage backend**:
-the usual WAL/pool initialization and CRUD remain, and absent tables are created.
-Registration across several models is not one atomic schema transaction; an
-earlier absent table can be created before a later model refuses its schema.
-Use explicit offline preparation for incompatible existing stores.
+This setting still permits WAL setup, new tables and CRUD. Registration skips
+the `_migrations` ledger. If a later model fails validation, tables already
+created for earlier models can remain.
 
 ### Opt-in NOT NULL defaults
-
-Set `json_schema_extra['x-sqlite-not-null-default'] = True` on an ordinary stored
-field to derive its SQL constraint from a static `Field.default`:
 
 ```python
 from pydantic import Field
 
-# Fields inside a model declaration:
-status: str = Field(
-    default='created',
-    json_schema_extra={'x-sqlite-not-null-default': True},
-)
-is_read: bool = Field(
-    default=False,
-    json_schema_extra={'x-sqlite-not-null-default': True},
-)
+# Inside a model:
+status: str = Field(default='created',
+                    json_schema_extra={'x-sqlite-not-null-default': True})
 ```
 
-The string default produces `TEXT NOT NULL DEFAULT 'created'`; the Boolean
-produces `INTEGER NOT NULL DEFAULT 0` (`True` produces `1`). String contents are
-single-quote escaped as literal data, never interpreted as SQL. Missing defaults,
-None, factories, non-string/non-Boolean defaults and strings containing NUL raise
-`ValueError`. Factories are never executed to derive a SQL default.
+Supply marked fields explicitly on Python `Model.create()`. SQLite binds
+`NULL` for omitted values, bypassing the SQL default.
 
-Marked Boolean defaults use INTEGER consistently for creation, validation and
-native round trips: SQLite binds bools as integers and Pydantic restores bools on
-model reads. Unmarked Boolean creation remains TEXT, and its legacy migration and
-read normalization behavior is unchanged.
+The hint derives SQL constraints from a static string/Boolean default:
 
-False mode requires the marked column's PRAGMA type (case-insensitive), NOT NULL
-flag and literal default to match this projection. It does not evaluate default
-expressions or accept arbitrary equivalent SQL expressions. Default true mode
-uses the hint for new tables or missing columns but does not retrofit constraints
-on existing columns; review such changes as an explicit offline migration.
+| Default | SQL |
+|---|---|
+| `'created'` | `TEXT NOT NULL DEFAULT 'created'` |
+| False / True | `INTEGER NOT NULL DEFAULT 0` / `1` |
+
+Strings are quote-escaped data. Missing/None/factory/non-string-non-Boolean/NUL
+defaults raise ValueError; factories are never executed.
+Marked bools use INTEGER and native model round trips; unmarked bool storage
+retains its legacy behavior.
+
+With `auto_migrate=False`, the PRAGMA type must match ignoring case, and NOT NULL
+and the literal default must match exactly. With `True`, the hint applies to new
+columns only. Migrate existing constraints explicitly.
 
 ### Explicit manual migrations
 
-Manual migrations subclass `Migration` with `up(cursor)` and `down(cursor)`.
-`SQLiteMigration.run_migrations()`, `rollback(steps=1)` and `migration_status()`
-manage recorded migrations from the configured directory. `SQLiteMigration` also
-accepts keyword-only `auto_migrate=True`; storage passes its policy through.
-The flag controls model registration only, not these explicitly invoked manual
-APIs. Their first use in false mode initializes the tracking ledger. A down method
-is not a guarantee that lost data can be recovered. See
-[Operations](../../../docs/OPERATIONS.md#migrations).
+Import `Migration` and `SQLiteMigration` from `n3tx_core.storage.sqlite_migration`.
+Put a `Migration` subclass with `up(cursor)` and `down(cursor)` in each
+`YYYYMMDD_NNN_description.py` file. The runner loads non-private Python files
+in filename order.
 
-## Gotchas
+`SQLiteMigration(database='database.db', migrations_dir='migrations', *, auto_migrate=True)`
+uses a ledger even with `auto_migrate=False`. The first explicit call, including
+status, can initialize that ledger.
 
-- Registration is a database-changing operation; inspect startup logs and backups.
-- No general cascade, inverse-relation maintenance or child authorization follows
-  from a field declaration.
-- JSON arrays do not offer per-element SQL updates through the model API.
-- Raw storage writes bypass merged-model validation and route policy.
-- Do not advertise pooled connections or WAL as distributed-write support.
+| Call | Result |
+|---|---|
+| `migration_status()` | `{'applied': [(name, timestamp), ...], 'pending': [name, ...]}` |
+| `run_migrations()` | Newly applied names, in order |
+| `rollback(steps=1)` | Reversed migrations' names, newest first; requires their files |
 
-## Changelog
-
-- 2026-11-12: Document opt-in non-migrating registration, shared native column
-  projection and safe static string/Boolean NOT NULL defaults. Distinguish model
-  validation from explicit manual migrations and read-only storage.
+Each migration commits separately. A later failure leaves earlier commits in
+place. `down()` cannot recover dropped data; keep a tested backup.

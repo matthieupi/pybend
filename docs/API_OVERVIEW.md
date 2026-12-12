@@ -1,141 +1,125 @@
 # N3TX API Overview
 
-This reference describes generated FastAPI HTTP routes. The running application's
-model schemas and `/openapi.json` identify its concrete fields and methods.
+Start with a registered class name. In the [tutorial](GETTING_STARTED.md),
+`GET /Issue` describes fields and actions; `/openapi.json` lists the routes.
+The examples below use direct HTTP with DEBUG off.
 
 ## Routing Modes
 
-| Mode | Execution path |
+| Mode | Path |
 |---|---|
-| `direct` | HTTP route factory -> policy/model call -> storage |
-| `actor` | HTTP -> NetworkAPI -> TX -> Matrix -> actor-capable model |
+| `direct` | HTTP -> policy/model call -> storage |
+| `actor` | HTTP -> NetworkAPI -> TX -> Matrix -> ActorModel |
 
-Construction via factory, builder or raw primitives is a separate decision.
-Shared model operations do not imply universal transport parity. This guide and
-the [tutorial](GETTING_STARTED.md) primarily verify direct routing.
+The factory defaults to `direct`. For TX correlation, caller forwarding and
+stream errors see [actor adapters](../packages/n3tx-actors/docs/network-adapters.md).
 
 ## General API Conventions
 
 ### Base URL and request format
 
-Core defaults `API_URL` to `http://localhost:5000`. Set `N3TX_API_URL` before
-import to the externally reachable origin/prefix. This controls advertised
-identities, not Uvicorn's bind address. JSON APIs use `Content-Type:
-application/json`. Use POST for parameterized domain actions; current direct
-action handlers parse a body even for declared GET methods, which is not a
-portable browser request shape.
+Set `N3TX_API_URL` before import (default `http://localhost:5000`) to the public
+origin/prefix. It controls advertised identities; the ASGI server sets its own
+bind address. Send JSON with `Content-Type: application/json`.
 
 ### Authentication
 
-`BaseUser` subclasses provide register/login. Send returned JWTs through
-`x-access-token`. Missing tokens produce empty identity, then the route policy
-decides access; malformed/expired tokens return 401. A bearer token alone is not
-the normal user-auth header. Service authentication uses a distinct trusted
-forwarding protocol; see [remote trust](../packages/n3tx-actors/docs/network-adapters.md#remotematrix-and-remoteref).
+Send the [login JWT](AUTHORIZATION.md#authentication-jwt) in `x-access-token`.
+Verify the claims before debugging a policy denial:
+
+```sh
+curl -i http://localhost:5000/auth/me -H "x-access-token: $TOKEN"
+```
+
+Expect `{user_id, email, role}` or 401. A missing token leaves other handlers
+with anonymous identity; an invalid or expired token returns 401.
 
 ### Response format
 
 | Operation | Shape |
 |---|---|
 | Schema | JSON Schema with N3TX extensions |
-| Create/read/update | Entity fields plus top-level `$schema` and `$id` |
-| List without limit | Array of entities |
+| Create/read/update | Fields plus top-level `$schema` and `$id` |
+| List without limit | Entity array |
 | List with limit | `{data: [...], meta: {total, limit, offset, has_more}}` |
 | Delete | `{"message":"Deleted successfully"}` |
-| Action | Declared method result; not universally an entity or envelope |
-| Stream | `text/event-stream`, not one JSON document |
+| Action | Declared method result |
+| Stream | `text/event-stream` |
 
-Direct GET serialization enriches local children. Direct create/update response
-validation can omit nested identity metadata. Consumers must not assume that
-every nested dict in every response includes `$id`.
+GET enriches local children; create/update validation can omit nested identity
+metadata. See [CRUD](API_CRUD_ENDPOINTS.md).
 
-### `$id` migration note
+### Entity URLs
 
-An issue fetched at `/issues/1` advertises `/Issue/1`. A child keeps flat identity
-such as `/Label/1`, not a parent-scoped URL. Table routes remain available.
-`GET /Issue` is schema; `GET /Issue/_` is collection data; `GET /Issue/@` is an
-optional HTML shell. Use returned identities rather than reconstructing nested
-resource paths.
+```text
+GET /issues/1 → entity (URL suffixes shown)
+                 ├─ $id → /Issue/1
+                 ├─ $schema → /Issue
+                 └─ labels[0].$id → /Label/1
+
+GET /Issue   → schema
+GET /Issue/_ → collection JSON
+GET /Issue/@ → optional HTML shell
+```
 
 ## Foreign Keys & Relationships
 
-Local `list[T]` stores IDs and returns hydrated models. `Ref[T]` is an absolute
-HTTP(S) URL, not an integer foreign key. Scalar model annotation rewriting depends
-on inheritance; see [Models](MODELS.md#references). A relation does not generate
-parent-scoped nested CRUD or imply child authorization/cascade deletion.
+For `list[T]`, send saved local IDs and expect hydrated children. For `Ref[T]`,
+send an absolute HTTP(S) URL. Check the
+[effective annotation](MODELS.md#scalar-annotation-rewriting) for scalar fields.
 
 ## Data Types
 
-| Python shape | JSON shape |
-|---|---|
-| str / int / float / bool | String / number / number / boolean |
-| Optional value | Value or null if supported by the operation |
-| list / dict | Array / object |
-| Local model collection | Array of hydrated model objects on reads |
-| Ref / list of Ref | URL string / URL array |
-| datetime | Serialized timestamp; use explicit timezone-aware application values |
-| Enum / Literal | Declared values; inspect schema |
-
-Pydantic validates model input. Direct custom argument conversion is narrower
-than general Pydantic validation; see [Actions](API_CUSTOM_ENDPOINTS.md#request-format).
+Use JSON arrays and objects for lists and dictionaries, timestamp strings for
+datetimes, and declared values for Enum/Literal. Check null handling by operation:
+[action arguments](API_CUSTOM_ENDPOINTS.md#request-format) differ from CRUD fields.
 
 ## Error Handling
 
-Check HTTP status before treating a body as success. Error `detail` may be a
-string or a validation-error list. Unexpected failures need not return JSON.
-Do not display internal traces or source lines to end users.
+Errors normally use `{"detail": ...}`; detail may be text or a validation list.
+Unhandled failures need not return JSON. Check HTTP status first.
 
 ### Status codes
 
-| Status | Typical direct-route use |
+| Status | Typical use |
 |---|---|
-| 200 | Read/list/update/delete and successful custom methods, including login/register |
-| 201 | Generated CRUD create |
-| 400 | Missing action argument, rejected update shape, MethodError default |
-| 401 | Invalid token or invalid login |
-| 403 | Evaluated access rule denies |
+| 200 | Read/list/update/delete, actions, login/register |
+| 201 | CRUD create |
+| 400 | Missing action argument, rejected update shape, default MethodError |
+| 401 | Invalid token/login |
+| 403 | Access denied |
 | 404 | Missing resource |
-| 409 | Duplicate registration or explicit action conflict |
-| 422 | Pydantic request/update validation or direct action conversion failure |
-| 500 | Unhandled server error; not a stable domain validation contract |
+| 409 | Duplicate registration or explicit conflict |
+| 422 | Request/model validation or argument conversion |
+| 500 | Unhandled failure |
 
-Current caveat: direct PUT forwards Pydantic errors into HTTPException detail.
-Raw exception objects in validator error context can fail JSON serialization,
-turning rejection into 500. JSON-safe `PydanticCustomError` context is used in the
-tutorial. A list policy can return an empty result instead of 403; see
-[Authorization](AUTHORIZATION.md).
+Direct PUT forwards Pydantic error details; raw exception objects in validator
+context can cause JSON serialization to fail with 500. Use JSON-safe
+`PydanticCustomError` context as in the tutorial. List denial may instead produce
+an empty result: [SQL pushdown](AUTHORIZATION.md#sql-pushdown).
 
 ## OpenAPI / Swagger Documentation
 
-`GET /ClassName` is public schema discovery. `/openapi.json` remains available;
-`/docs` and `/redoc` are configured only with DEBUG true. Do not enable DEBUG on
-an exposed application merely for interactive documentation.
+`/ClassName` and `/openapi.json` are public discovery endpoints.
+`/docs` and `/redoc` require global DEBUG. Keep DEBUG false on exposed services;
+[registration behavior](AUTHORIZATION.md#authentication-jwt) changes with it.
 
 ## Optional File API (`n3tx-files`)
 
-Registering File adds metadata CRUD and package-owned byte routes:
-
-| Route | Wire format |
+| Route | Format |
 |---|---|
-| `POST /files/upload` | Multipart field `upload`; returns File metadata |
-| `GET /files/{id}/download` | Binary bytes |
-| `GET /File/{id}/download` | Class-name binary mirror |
+| `POST /files/upload` | Multipart `upload`; returns File metadata |
+| `GET /files/{id}/download`, `/File/{id}/download` | Binary bytes |
 
-Range reads and canonical File materialization are covered by the
-[File guide](../packages/n3tx-files/docs/file.md). Do not treat binary endpoints
-as JSON actions or mount uploaded files in static assets.
+[File guide](../packages/n3tx-files/docs/file.md): ranges, materialization,
+authorization and byte lifecycle.
 
 ## CORS
 
-The backend defaults to wildcard origins with credentials disabled. At this
-revision, factory/builder `cors_origins` is not forwarded to FastAPIBackend.
-Use the reviewed native backend setup described in
-[bootstrap](../packages/n3tx-core/docs/app-bootstrap.md#raw-primitives) or fix
-the framework wiring separately before relying on an origin restriction.
-CORS is not authorization.
+Check actual response headers. The factory accepts `cors_origins` but leaves
+the backend wildcard in place. [Set origins directly](../packages/n3tx-core/docs/app-bootstrap.md#raw-primitives).
 
 ## Rate Limiting and Versioning
 
-Generated APIs do not provide a general rate limiter or application API version
-policy. Configure ingress limits and plan schema/client compatibility explicitly.
-See [Operations](OPERATIONS.md) and [CRUD](API_CRUD_ENDPOINTS.md).
+Set request limits at ingress or in the app. Check existing clients against
+the deployed routes and schemas before [release](OPERATIONS.md#release-verification).

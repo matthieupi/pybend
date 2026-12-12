@@ -1,35 +1,14 @@
 # Frontend guide
 
-N3TX renders backend models through runtime schemas and native Web Components.
-The application still supplies model registration, storage, access policy, a page
-layout, and module imports. Start with the [application tutorial](../GETTING_STARTED.md)
-for backend/authentication setup; this guide explains the browser side.
+Add profile navigation and theme support to the [tutorial](../GETTING_STARTED.md).
+The browser reads the `Issue` schema, loads a page of records and binds each
+card to an NTT entity.
 
 ## 1. Bootstrap through the native app
 
-Install `n3tx-ui` alongside `n3tx-core` in the application's Python environment.
-Import UI before defining models that request its capability. Continue in the
-tutorial's existing `main.py` (there is no separate `models.py`). Keep its imports
-and `User`, `Label`, `Issue` declarations; its final bootstrap is:
-
-```python
-# In tutorial main.py, after the existing model declarations.
-from pathlib import Path
-
-app = create_app(
-    models=[User, Label, Issue],
-    storage="sqlite:///issues.db",
-    static_dir=str(Path(__file__).parent / "static"),
-    jwt_secret=config.JWT_SECRET,
-    debug=False,
-    ssr="off",
-    name="Issue tracker",
-)
-```
-
-Create `static/index.html` in that application. Use this complete shell with a
-registered `Issue` model and its read policy configured. An empty collection is
-valid; denied reads remain denied even if the page loads.
+Use the tutorial's `create_app` settings (`static_dir` pointing to `static/`,
+`ssr='off'`) and login routes. Save this local demo as `static/index.html`.
+Use **trusted input** throughout the demo: [generated forms interpolate HTML](../../packages/n3tx-ui/docs/formidable.md#custom-form-path).
 
 ```html
 <!doctype html>
@@ -65,76 +44,52 @@ valid; denied reads remain denied even if the page loads.
 </html>
 ```
 
-Module dependencies initialize Matrix and NTT; do not create another Matrix.
-Dynamic imports deliberately follow identity initialization: static imports are
-evaluated before the `await` and could upgrade protected elements too early.
-This retains the tutorial's **trusted-input local demo only** restriction; see
-[Formidable HTML safety](../../packages/n3tx-ui/docs/formidable.md#custom-form-path).
-The built-in login pages assume a compatible concrete `BaseUser` model and routes;
-use the tutorial's authentication setup rather than a hand-written login action.
+Log in at `/login.html`, then open `/index.html`. Import each additional
+renderer in the shell, including tags selected by schema hints.
+
+```text
+index.html
+  ├─ CSS + theme config → theme.js applies the palette
+  └─ await permissions.init()
+       │ user or null (no token, rejected or failed lookup)
+       ↓
+     import NTT.js → initialize Matrix
+       ↓
+     import tag modules → upgrade matching elements → attach to NTT
+```
 
 ### One URL namespace, several source packages
 
-```text
-Requested /components/ntx-list.js
-       |
-       +-> app static overrides
-       +-> n3tx-agents static (if importable)
-       +-> n3tx-ui static
-       +-> n3tx-core static
-             first matching file wins
-```
-
-`/core/NTT.js` comes from core; `/components/ntx-list.js` comes from UI.
-Their relative imports resolve in the **same root namespace**. A separate
-`/static/ui` mount alone is not a working bootstrap. Keep override names deliberate;
-an app `config.js` replaces the framework file rather than merging with it.
-
-Browser `config.API_URL` defaults to `window.location.origin`; `WS_URL` defaults
-to empty (HTTP). Backend schema `$id` supplies deployed API identity, so configure
-the backend API URL correctly too. For cross-origin or prefixed deployments,
-review [transport](TRANSPORT.md) and static URL assumptions rather than replacing
-the model contract with client constants.
+The first matching file wins: **app → agents (if available) → UI → core**.
+Serve `/core/NTT.js` and `/components/ntx-list.js` from that shared root so
+relative imports resolve. An app `config.js` replaces the entire framework
+file. Set [transport origins](TRANSPORT.md#configuration) before loading NTT.
 
 ## 2. Schema and data are separate readiness states
 
 ```text
-<ntx-list model="Issue">
-   | ATTACH
-   v
-NTT registry -- GET /Issue --> schema + $defs
-   | creates DynamicClass; replays waiting attachments
-   v
-ListElement.definedCallback()
-   | READ {limit:20, offset:0, depth:1}
-   v
-GET /Issue/_ --> {data:[...], meta:{...}}
-   | DynamicClass.READ: upsert entity cache, notify address list
-   v
-<ntx-item ref="Issue/1">
-   | ATTACH -> entity -> DESCRIBE {proto, data}
-   v
-NTTElement.value -> update(prev,next) or scheduleRender() -> UI
+First attachment, empty cache
+  GET /Issue → register $defs → build DynamicClass
+    ↓
+  CLASS READY: schema, possibly zero records → replay attachments
+    ├─ list model="Issue" → definedCallback()
+    │    └─ GET /Issue/_ (default limit 20, depth 1)
+    │         └─ upsert entities and notify lists
+    └─ card ref="Issue/1"
+         ├─ cached → use existing entity
+         └─ missing → queue attachment; start or join GET /Issue/1
+
+  ENTITY READY (either card path)
+    └─ DESCRIBE {proto,data} → assign value → patch or render
 ```
 
-- `NTT.attach('Issue', callback)` means **schema/class ready**, not records loaded.
-- `NTT.SCHEMA()` registers classes; it does not automatically request every record.
-  Lists initiate paginated reads; missing member attachments initiate individual reads.
-- `NTT.get('Issue/1')` reads the current cache synchronously; it is not a fetch.
-- Entity `$schema` identifies its model; `$id` identifies the entity. Local
-  relationships retain flat child identities, not invented parent-scoped URLs.
-- Browser notifications synchronize local consumers. They do not by themselves
-  prove cross-client live updates or conflict resolution.
+Use `definedCallback()` for `properties`, `methods`, `ui` and `access`.
+Wait for the entity before reading field values.
 
-The flow above describes default READ/cache lists. Optional
-[`NTTList.query`](../../packages/n3tx-ui/docs/components.md#independent-native-list-queries)
-instead invokes a filtered native collection GET and owns its returned IDs and
-pagination per instance. Two queries of the same model share NTT entities, not
-membership or page counts. Both modes use native list presentation.
-
-The backend model owns the contract. Components consume `properties`, `methods`,
-`$defs`, `ui`, and `access`; do not hand-copy those sections into app JavaScript.
-See [models](../MODELS.md) and [schema pipeline](../../packages/n3tx-core/docs/schema-pipeline.md).
+`$schema` identifies the model; `$id` identifies the record. The default list
+shows cached addresses. For two filters on `Issue`, give each list a
+[`query`](../../packages/n3tx-ui/docs/components.md#independent-native-list-queries).
+They share [entity values](ACTORS.md) and track membership and pages independently.
 
 ## 3. Choose an extension point
 
@@ -151,25 +106,25 @@ See [models](../MODELS.md) and [schema pipeline](../../packages/n3tx-core/docs/s
 
 ## 4. Security and lifecycle limits
 
-Backend authorization and validation remain authoritative. `ui.display=false`
-does not make a field secret; hiding a button does not deny its API action.
-Permissions metadata is a browser rendering aid, not an access grant. See
-[authorization](../AUTHORIZATION.md).
+Apply [authorization](../AUTHORIZATION.md) and validation on every backend
+entrypoint. Browser permissions and `ui.display` control presentation.
+Wait for a [write reply](MESSAGE_PROTOCOL.md#writes-and-responses) before showing success.
 
-Entity saves may send the complete current value. HTTP partial updates preserve
-omitted fields, but supplied collections replace the field and writes are
-last-write-wins. A domain method can express append/remove intent; its name does
-not make the implementation atomic. See [update semantics](../API_CRUD_ENDPOINTS.md#update-resource).
+### Preloading
 
-### Preloading is not prerendering
+NTT consumes inline `application/json` scripts once. Key schema by class
+and data by `__tablename__`. Preloading can still result in a network read:
 
-`prerender()` is a component lifecycle hook for structural DOM. NTT also supports
-one-shot JSON tags named `data-ntx-schema="Issue"` and
-`data-ntx-data="issues"` (the latter uses `__tablename__`). Those tags seed runtime
-state; they are not server-rendered components. Native app SSR modes inject schemas
-and/or bundles, not an automatic authorization-safe dump of all records. Queue
-replay can trigger a consumer READ before preloaded data is consumed, so do not
-promise zero network requests. Never inline private data into a shared cached page.
+```text
+data-ntx-schema="Issue" → NTT.SCHEMA
+  1. Register classes and replay queued attachments
+       └─ a list can request GET /Issue/_ now
+  2. Consume data-ntx-data="issues" if present
+       └─ pass inline records to Issue.READ
+```
+
+Keep private data out of shared cached HTML. Build component structure in
+[`prerender()`](../../packages/n3tx-ui/docs/components.md#lifecycle).
 
 ## Troubleshooting
 
@@ -182,11 +137,4 @@ promise zero network requests. Never inline private data into a shared cached pa
 | Custom renderer stops updating | Inherited `update()` patch policy versus new DOM structure |
 | Widget loses its handler | Formidable HTML serialization; use native inputs or custom elements |
 
-## Further reference
-
-[Components and routing](COMPONENTS.md) · [Runtime actors](ACTORS.md) ·
-[Message protocol](MESSAGE_PROTOCOL.md) · [Transport](TRANSPORT.md) ·
-[Test harness](../../tests/frontend/README.md).
-
-The numbered enhancement/refactor documents and [package proposal](PACKAGE_ARCHITECTURE.md)
-are historical design records, not current instructions.
+The numbered proposals and [packaging plan](PACKAGE_ARCHITECTURE.md) preserve design history.

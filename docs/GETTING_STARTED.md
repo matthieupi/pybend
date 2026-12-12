@@ -1,31 +1,29 @@
 # Getting Started with N3TX
 
-Build a local issue tracker with authenticated users, private issues, public
-labels, a resolution action, SQLite persistence and a schema-driven UI. No custom
-CRUD routes, client-side model definitions or provider calls are needed.
+Build an issue tracker, sign in as Alice and resolve a private issue. Then use
+a second account to check that labels are public but Alice's issues stay private.
+The app uses SQLite, generated HTTP routes and native browser components.
 
-⚠️ **Trusted-input local demo only—not a safe shared-content UI.** Formidable
-currently interpolates some names/titles into HTML without escaping. Public
-labels can be created by any registered user. The restricted name alphabet below
-rejects HTML-bearing label and issue names; it does **not** sanitize arbitrary
-fields, resolutions, existing data or schema text. Use only trusted test
-content and do not expose this demo to untrusted users. Read the
-[Formidable HTML safety limits](../packages/n3tx-ui/docs/formidable.md#custom-form-path).
+**Use trusted local test content.** Formidable interpolates some names/titles into
+HTML. The example's name alphabet limits those inputs but does not sanitize other
+fields or schema text. Keep the demo private:
+[HTML safety limits](../packages/n3tx-ui/docs/formidable.md#custom-form-path).
 
 ## Prerequisites
 
-Python 3.10+ is the package minimum. The documentation verifier uses Python 3.11.
-Use a new directory and a virtual environment, not a production database.
+Start in a new directory with Python 3.10+ and disposable storage. Create the
+asset directory now so it is present when the server starts.
 
 ```bash
 python3 -m venv .venv
 . .venv/bin/activate
 python -m pip install n3tx-core n3tx-ui
+mkdir static
 ```
 
-To use this checkout, substitute the editable install from the
-[root README](../README.md#installation). Run subsequent commands in your app
-directory with that environment active.
+For an [editable install](../README.md#installation), run the replacement pip
+command from the N3TX root, then return to the app directory. Keep the virtual
+environment active.
 
 ## Configuration
 
@@ -37,19 +35,21 @@ export N3TX_API_URL=http://localhost:5000
 export N3TX_JWT_SECRET="$(python -c 'import secrets; print(secrets.token_urlsafe(48))')"
 ```
 
-Keep the same secret when restarting if you want existing tokens to remain valid.
-It is not an application data encryption key. Do not commit it.
-
-⚠️ Global DEBUG changes security behavior: `BaseUser.register_user()` grants
-**admin** when it is true. Passing `debug=False` alone does not reset a global
-DEBUG value previously enabled in the process.
+Reuse this shell for restarts. Generating a new secret invalidates existing
+tokens; keep it outside Git. Set DEBUG before import because
+[DEBUG registration grants admin](AUTHORIZATION.md#authentication-jwt).
 
 ## Your First API
 
-Save this complete block as `main.py`. Import UI before declaring models so its
-view capability is registered. Labels are intentionally public; do not put
-private information in them. Issue lists use OWNER, not AUTHENTICATED: the latter
-does not gate anonymous direct list reads in this checkout.
+Save this as `main.py`. Importing `n3tx_ui` first enables the models' UI
+settings. `OWNER` protects both the issue list and individual rows.
+
+```text
+Alice (User 1) ── owns ──→ Issue 1 ── labels ──→ Label 1 ("bug")
+                              │                    ↑ public, reusable
+                              └─ related → URL     │
+Bob   (User 2) ── owns ──→ Issue 2 ── labels ──────┘
+```
 
 <!-- tutorial: main.py -->
 ```python
@@ -133,19 +133,10 @@ app = create_app(
 )
 ```
 
-The issue heading deliberately uses `name`: the native collection create editor
-starts with an empty value, and Formidable renders a `name` header input in that
-case. A required `title` field would be excluded from the body without getting a
-matching header input. This is a tutorial model choice, not a runtime fix.
-
-The validator uses `PydanticCustomError` with JSON-safe context. In this checkout,
-the direct PUT error handler can fail to serialize a validator's raw `ValueError`
-context and return 500 instead of 422. This does not make the invalid write valid.
-
-User CRUD is intentionally restricted: registration and login are inherited
-public methods, while generic user create/update/delete are denied. This avoids
-exposing a role-editing endpoint. The inherited registration flow does not verify
-email addresses, rate-limit attempts or enforce a password-strength policy.
+Keep `name` for the editable header on a new item. The model validator runs
+even on ordinary edits, so an issue cannot close with a blank resolution.
+`PydanticCustomError` keeps its HTTP error details JSON-safe. The User wildcard
+blocks generic writes; inherited login and registration explicitly allow anyone.
 
 ### Run Your API
 
@@ -153,14 +144,13 @@ email addresses, rate-limit attempts or enforce a password-strength policy.
 python -m uvicorn main:app --host 127.0.0.1 --port 5000
 ```
 
-The server binds only to loopback. `N3TX_API_URL` controls advertised identities;
-the Uvicorn command controls the listening address. Visit `/Issue` for schema and
-`/openapi.json` for HTTP routes. `/docs` is disabled with DEBUG false.
+The server binds to loopback. Visit `/Issue` for schema and `/openapi.json` for
+routes; `/docs` is disabled with DEBUG false.
 
 ## Test Your API
 
-The commands below use curl from a second terminal. Python can also issue these
-requests; the repository verification script uses an in-process HTTP client.
+Open a second terminal in the same directory. Keep it open so later requests
+can reuse `TOKEN`.
 
 ### Register and log in
 
@@ -175,13 +165,13 @@ TOKEN=$(curl -fsS http://localhost:5000/users/login \
   | python -c 'import json,sys; print(json.load(sys.stdin)["token"])')
 ```
 
-Both successful calls return HTTP 200 with `token` and `user`; `user.role` is
-`user`. Wrong credentials return 401; duplicate registration returns 409.
-Send the JWT through `x-access-token`, not a user ID in a JSON body.
+Both return 200 with `{token, user}` and role `user`. Wrong credentials return 401;
+duplicate registration returns 409. Requests authenticate through `x-access-token`.
 
 ### Create a label and an issue
 
-These IDs assume a fresh database. Otherwise substitute returned IDs.
+Create the label first. On a fresh database both IDs are 1. Otherwise replace
+the label ID in `labels` and use the returned issue ID in later URLs.
 
 ```bash
 curl -i http://localhost:5000/labels \
@@ -201,14 +191,8 @@ ending in `/Issue/1`, and the authenticated user's ID in `user_owner`.
 | `labels: list[Label]` | Ordered local ID array | Hydrated Label objects; GET responses enrich them with flat `/Label/{id}` identity |
 | `related: list[Ref[Label]]` | URL array | URL strings; no remote fetch on ordinary reads |
 
-Direct create/update response validation can omit nested `$schema`/`$id` even
-though the top-level identity remains. Use GET to inspect the enriched child
-representation; do not assume identical nested metadata on every response path.
-
-The `.invalid` URL demonstrates reference validation without contacting a server.
-An integer is not a valid `Ref[Label]`. Referenced labels must be registered and
-exist locally for local hydration. See [Models](MODELS.md#references) for scalar
-annotation behavior and lifecycle limits.
+Expect child `$schema` and `$id` on GET; writes may omit them. The `.invalid`
+URL illustrates a [pointer](MODELS.md#references) that never needs to resolve here.
 
 ### List, read and update
 
@@ -227,9 +211,8 @@ the association list, not the Label rows.
 
 ### Add custom logic
 
-The model already declares `resolve`. It validates a domain operation, persists
-the resolution and reports the caller. The same model validator also rejects a
-CRUD patch that closes an issue without a resolution.
+While the issue is still open, try `PUT /issues/1` with `{"status":"closed"}`.
+Expect 422. Then call `resolve` to save both fields together:
 
 ```bash
 curl -i http://localhost:5000/issues/1/resolve \
@@ -237,11 +220,9 @@ curl -i http://localhost:5000/issues/1/resolve \
   -d '{"resolution":"Tab order now follows the visible controls"}'
 ```
 
-The response is `{issue: {...}, resolved_by: ...}`. The `user` argument is
-server-injected; it is absent from method input schema. Calling resolve again
-returns 409. Ordinary edits still use CRUD; this action is not the only permitted
-way to change status. It is also not an atomic compare-and-set: concurrent
-resolution calls can race.
+Check `issue.status` for `closed` and `resolved_by` for Alice's ID. The server
+injects `user`; only `resolution` appears in the method inputs. A repeat call
+returns 409. Concurrent calls can still race, and a valid PUT can also close an issue.
 
 ### Check denied and invalid requests
 
@@ -258,14 +239,13 @@ resolution calls can race.
 | Action with missing resolution | 400 |
 | Invalid token | 401 |
 
-Try these against the generated endpoints, not just direct Python calls.
-Direct Python CRUD is trusted application code and does not apply route policy.
+Check these through HTTP; direct Python CRUD skips route policy.
 
 ## Open the Native UI
 
-Create `static/` beside `main.py` and save this complete shell as
-`static/index.html` before starting the server. Bootstrap merges app assets, UI
-assets and core runtime into one namespace; no separate static mount is needed.
+Save `static/index.html` beside the app as shown below. Restart the server in
+the original shell so bootstrap registers the new file. The server exposes app,
+UI and core assets together. The shell waits for identity before mounting the list.
 
 <!-- tutorial: static/index.html -->
 ```html
@@ -298,44 +278,30 @@ assets and core runtime into one namespace; no separate static mount is needed.
 </html>
 ```
 
-Open `http://localhost:5000/login.html`, log in with the same account, then
-explicitly visit `http://localhost:5000/index.html`. Use the collection's create
-control, enter a trusted name, and save. Open the new issue, edit its name and
-save; use its `resolve` action with a nonempty resolution. Reload to check
-persistence. A second account should see only its own issues and receive 403
-when requesting the first account's issue through the API. These steps exercise
-native entities/forms/actions, not custom data plumbing.
+Log in as Alice at `http://localhost:5000/login.html`, then open
+`http://localhost:5000/index.html`. Create a **new** issue, edit and save its
+name, and resolve it with a nonempty explanation. Reload to check persistence.
+In a separate browser session, sign in as another registered user. Alice's
+issues should disappear from the list and direct reads should return 403.
 
-**Verification boundary:** generated HTTP login/create/edit/resolve and second-user
-denials passed, but the browser journey is not yet verified: the verification
-host cannot launch Chromium because `libglib-2.0.so.0` is absent. Do not interpret
-HTTP success as evidence that native form saves/actions work end to end. See the
-[T02E correction and verification report](../.project/documentation-overhaul/t02e-report.md).
-
-`/Issue/@`, `/Issue/1/@` and `/Label/@` remain **minimal viewing-only shells for
-this tutorial**, not the editing entrypoint: they do not initialize Permissions
-on the new page, and the collection shell does not set `allow-create`. A login
-token alone does not populate the permissions singleton on each new page.
-
-The HTML shell is public; its data requests still use the generated API's policy.
-UI hiding is not enforcement. For a custom renderer or widget, follow
-[Frontend architecture](frontend/ARCHITECTURE.md) and preserve native
-entity/schema/form handling rather than adding a second fetch-and-state layer.
+Use `index.html` for editing. Generated `/Issue/@`, `/Issue/1/@`, `/Label/@`
+shells do not initialize Permissions, and collection shells lack `allow-create`.
+A stored token alone does not initialize the new page's permission singleton.
+The public shell's data requests still enforce API policy.
+Extensions: [frontend architecture](frontend/ARCHITECTURE.md).
 
 ## Persistence and Cleanup
 
-Stop and restart with the same working directory and secret. `issues.db` retains
-users, labels and issues. Confirm the name and resolution with GET. Delete the
-issue through its generated route:
+Restart with the same directory and secret; confirm persisted name/resolution
+with GET. Delete the issue:
 
 ```bash
 curl -i -X DELETE http://localhost:5000/issues/1 -H "x-access-token: $TOKEN"
 ```
 
-Successful deletion returns 200 and `{"message":"Deleted successfully"}`;
-the next read returns 404. Labels are separate records and remain. To reset the
-whole tutorial, stop the server and remove only its disposable database and
-SQLite sidecars, or start in a new directory. Never delete a live database.
+Deletion returns 200 and `{"message":"Deleted successfully"}`; the next read is
+404. Labels remain. To reset, stop the server and remove only the disposable
+database/sidecars, or start in a new directory.
 
 ## Next Steps
 
@@ -347,7 +313,6 @@ SQLite sidecars, or start in a new directory. Never delete a live database.
 | Streaming actions | [Custom endpoints](API_CUSTOM_ENDPOINTS.md#streaming-endpoints); terminal/error behavior is transport-specific |
 | Deployment | [Operations](OPERATIONS.md); address list policies, CORS, backups and migrations before exposure |
 
-The [verification artifact](../.project/documentation-overhaul/verify_tutorial.py)
-extracts `main.py` from this page rather than maintaining a second application.
-Its results and browser-verification limits are recorded in
-[core-report](../.project/documentation-overhaul/core-report.md).
+The [documentation verifier](../.project/documentation-overhaul/verify_tutorial.py)
+extracts the marked `main.py` block for isolated HTTP checks. Exercise the HTML
+shell separately in a browser.

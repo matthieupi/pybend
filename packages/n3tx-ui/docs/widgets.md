@@ -1,41 +1,54 @@
 # Field widgets
 
-Widgets provide field-specific display, editing and compact rendering. Validation
-and field definitions stay in the Python model; the browser registers presentation.
+Choose a built-in widget in the Python field declaration. For example, to
+format a nonnegative amount and edit it with a number input:
 
-```text
-field schema -> registry -> display/edit DOM -> Formidable HTML serialization
-                        -> list string -> compact cell rendering
-                        -> validate -> client error message
+```python
+from pydantic import Field
+
+price: float = Field(
+    ge=0,
+    json_schema_extra={'ui': {'widget': 'currency', 'config': {'symbol': 'EUR'}}},
+)
 ```
+
+`ge=0` enforces the model constraint. `ui.config` changes presentation.
 
 ## Selection and API
 
-`getWidgetForField(fieldSchema)` resolves:
+Import `/widgets/index.js` to register built-ins and access `Widget`,
+`registerWidget(name,instance)`, `hasWidget(name)` and `getWidgetForField(schema)`.
+Registering a name replaces its previous instance.
 
-1. A registered explicit `ui.widget` name, with `ui.config`.
-2. Boolean type to `bool`.
-3. `x-ref` metadata to `reference`, with its model name.
-4. No match: type-based Formidable fallback.
+`getWidgetForField` returns `{widget, config, name}` using the first match:
 
-Import from `/widgets/index.js` to load built-ins and access `Widget`,
-`registerWidget(name,instance)`, `getWidgetForField(schema)` and `hasWidget(name)`.
-Registry-only imports do not load built-ins themselves. A later registration with
-the same name replaces the previous instance.
+1. Registered `ui.widget` with `ui.config` (default `{}`).
+2. `type: 'boolean'` selects `bool`.
+3. `x-ref` selects `reference` with `{model: schema['x-ref']}`.
+4. `{widget:null, config:{}, name:null}` lets Formidable render by type.
 
 | Widget method | Return | Use |
 |---|---|---|
 | `display(value,config,schema)` | DOM Node | Detail/display |
-| `edit(value,config,schema,onChange)` | Element containing a native input | Editing |
+| `edit(value,config,schema,onChange)` | Native control or element wrapping one | Editing |
 | `list(value,config,schema)` | String, potentially HTML | Compact cells; escape untrusted text |
 | `validate(value,config,schema)` | Error string or null | Client validation |
 | `escape(text)`, `truncate(text,maxLen=80)`, `el(tag,attrs={},children=[])` | Utilities | Text escaping/DOM assembly |
 
+```text
+Native table display
+  NTTRow.render() → NTTItem.row() → Formidable.formatDisplayValue()
+                                      ├─ widget → list() → cell markup
+                                      └─ fallback formatting by type
+
+Reference value changes → NTTItem.update() declines the text patch
+                        → render row again to mount live reference markup
+```
+
 ## A serialization-safe custom widget
 
-Save as application `static/widgets/code-widget.js` and import it in the shell
-before rendering the model. This changes presentation only; it adds no duplicate
-field rules or domain contract.
+Save this as `static/widgets/code-widget.js`. Import `/widgets/code-widget.js`
+in the shell before the first form renders:
 
 ```javascript
 import { Widget, registerWidget } from '/widgets/index.js';
@@ -49,6 +62,7 @@ class CodeWidget extends Widget {
   edit(value) {
     const input = document.createElement('input');
     input.type = 'text';
+    input.setAttribute('aria-label', 'Code');
     input.setAttribute('value', String(value ?? ''));
     return input;
   }
@@ -59,7 +73,7 @@ class CodeWidget extends Widget {
 registerWidget('code', new CodeWidget());
 ```
 
-In the application model (declaration excerpt):
+Select the registered name on the model field:
 
 ```python
 from pydantic import Field
@@ -67,22 +81,21 @@ from pydantic import Field
 code: str = Field(default='', json_schema_extra={'ui': {'widget': 'code'}})
 ```
 
-### Serialization is the important boundary
+### Mounted controls
 
-Formidable wraps widget DOM, then returns `outerHTML`. The final page receives
-new nodes, not the objects returned by `edit()`:
+```text
+widget.edit() → original control
+  ├─ listeners and onChange → stay on original nodes
+  └─ markup and attributes → Formidable serializes wrapper.outerHTML
+       └─ insert HTML → new nodes → bind handlers → edits → readFormValue
+```
 
-- `addEventListener` callbacks on the original widget node **do not survive**.
-  Do not rely on `onChange` callbacks for that rendering path.
-- Persist initial input state in attributes (`value`, `checked`, `selected`) or
-  textarea text content, not only mutable DOM properties.
-- Formidable stamps `data-key` and `data-type` on the first input/textarea/select
-  (or outer element). Native item/form handlers read those controls after mount.
-- Stateful interactive widgets should return a registered custom element whose
-  lifecycle binds its own listeners after insertion. Verify its value contract
-  with `readFormValue`; arbitrary custom elements are not automatically supported.
-- Style widget markup in the consuming shadow root. Page CSS cannot directly
-  select elements inside that root; inherited theme tokens still work.
+| Task | Implementation |
+|---|---|
+| Preserve initial values | Set `value`, `checked` or `selected` attributes, or textarea text |
+| Read edits | Formidable stamps `data-key` and `data-type` on the first input, textarea or select, falling back to the returned element. Keep its value readable by `readFormValue`. |
+| Add interactions | Bind after insertion or register a custom element that binds on connection and cleans up on disconnect |
+| Style the widget | Put selectors in the consuming shadow root; theme tokens inherit |
 
 ## Built-ins
 
@@ -93,33 +106,23 @@ new nodes, not the objects returned by `edit()`:
 | `date`, `datetime` | Formatted date / date or datetime-local input |
 | `markdown` | Markdown HTML / textarea; vendor/runtime behavior requires review for untrusted input |
 | `console` | Console text/ANSI rendering / readonly textarea |
-| `reference` | Typed URL pointer display / text input |
+| `reference` | Link to the entity / `type="url"` input for the complete entity URL |
 | `currency` | Formatted amount / number input; `ui.config.symbol` customizes symbol |
 | `textarea` | Block text / textarea |
 | `bool` | Read-only checkbox presentation / editable checkbox |
 | `list` | `ntx-list-field` array component |
 
-Example field configuration:
-
-```python
-price: float = Field(
-    ge=0,
-    json_schema_extra={'ui': {'widget': 'currency', 'config': {'symbol': 'EUR'}}},
-)
-```
-
-HTML escaping is not URL-policy validation, CSS sanitization, or Markdown
-sanitization. Prefer text nodes; validate URL schemes before creating links and
-never insert untrusted SVG/HTML into the icon registry. See
-[Formidable limitations](formidable.md) and [styling](styling.md).
+Insert text with `textContent` and escape compact output. Validate URL schemes
+and review CSS, Markdown and SVG separately. See
+[Formidable HTML limits](formidable.md#custom-form-path) and [shadow styles](styling.md#shadow-dom-styles).
 
 ## Verification
 
-Test display/edit serialization, value reading, empty/invalid inputs, and compact
-output, not just direct `widget.edit()` callbacks. The
+Mount the serialized HTML, edit with the keyboard and check the accessible
+label, `readFormValue` result and compact output. The
 [BoolWidget tests](../../../tests/frontend/tests/widgets/BoolWidget.test.js)
 demonstrate attribute serialization checks; [ReferenceWidget tests](../../../tests/frontend/tests/widgets/ReferenceWidget.test.js)
-cover URL-reference selection. Source:
+cover link targets and full-URL editing. Source:
 [registry](../src/n3tx_ui/static/widgets/registry.js),
 [Widget](../src/n3tx_ui/static/widgets/Widget.js),
 [built-in registration](../src/n3tx_ui/static/widgets/index.js).

@@ -1,23 +1,14 @@
 # ViewableMixin and model UI hints
 
-`n3tx_ui` registers a Python model capability and a schema extension on import.
-The capability owns HTML view routes; core still owns models/data routes.
-
-```text
-import n3tx_ui
-  -> register_mixin('__viewable__', ViewableMixin, also_if=['__ui__'])
-  -> register viewable schema stage after core ui stage
-       |
-define model -> capability injection -> register model/routes
-       |
-schema() -> ui hints     GET /Model/@ -> browser component shell
-```
+Import `n3tx_ui` **before declaring the model**. Set `__viewable__ = True` or
+provide a nonempty `__ui__` to add HTML routes. The mixin is injected at
+class definition time.
 
 ## Declaration
 
-Complete model declaration; pass this class to the application's `create_app`.
-The read policy here is public for demonstration; write policy must be chosen
-for the application. This is not a complete authentication tutorial.
+Register this `Issue` in `create_app(models=[...])`. Its policy allows public
+reads and authenticated writes. See the [tutorial](../../../docs/GETTING_STARTED.md)
+for login setup.
 
 ```python
 import n3tx_ui
@@ -31,24 +22,17 @@ class Issue(ProtoModel):
     __access__ = {'read': ANYONE, 'create': AUTHENTICATED,
                   'update': AUTHENTICATED, 'delete': AUTHENTICATED}
     __ui__ = {
-        'field_order': ['title', 'description'],
+        'field_order': ['name', 'description'],
         'renderer': {'item': 'ntx-item', 'list': 'ntx-list'},
     }
-    title: str = Field(min_length=1)
+    name: str = Field(min_length=1)
     description: str = Field(default='', json_schema_extra={'ui': {'widget': 'textarea'}})
 ```
 
-`__viewable__ = True` explicitly opts in; a truthy `__ui__` also triggers
-injection. Import before model definition, not merely before app build. A late
-import registers the schema stage globally and can emit hints on a later schema
-generation, but does **not** retroactively inject the mixin into existing classes.
-Invalidating a schema cache is not a repair for missing capability injection.
-
 ## UI hints and consumers
 
-The stage copies `__ui__` into schema `ui`, including related `$defs`; it copies
-method hints into matching `methods[name].ui`. Extra keys can pass through, but
-passing through is not proof that any frontend consumes them.
+After core `ui`, the `viewable` schema stage copies `__ui__` into `ui` and
+related `$defs`. It maps `__ui__['methods'][name]` to `methods[name].ui`.
 
 | Hint | Consumer/effect |
 |---|---|
@@ -59,13 +43,12 @@ passing through is not proof that any frontend consumes them.
 | `description`, `create_label` | Default collection header copy |
 | `populate.depth` | List/entity read depth hint |
 | `methods[name].layout` | `fieldset`, `inline`, `button` method presentation |
-| `methods[name].attach_to` | Method placement after a field, not mutation behavior |
+| `methods[name].attach_to` | Place the action after the named field |
 | `methods[name].icon`, `count_field`, `button_label`, `placeholder`, `widget` | Method control presentation |
 
-Per-field `json_schema_extra` can carry `ui.widget`, `ui.config`, `ui.display`,
-`ui.placeholder` and access hints. The [form guide](formidable.md) describes actual
-filtering and validation limitations. Model/action rules are enforced at backend
-boundaries; UI metadata alone does not protect data.
+Use field `json_schema_extra` for [widget selection](widgets.md) (`ui.widget`,
+`ui.config`), `ui.display`, `ui.placeholder` and [form access hints](formidable.md#layout-and-method-parameters).
+Enforce access through backend policies.
 
 ## HTML view routes
 
@@ -77,26 +60,28 @@ boundaries; UI metadata alone does not protect data.
 | `/Issue/1/@detail` | Declared detail/item fallback |
 | `/Issue/1/@chat` | Declared chat tag, otherwise `ntx-chat` (requires agents assets) |
 
-Named views resolve `renderer[view]` first. Known collection fallbacks are list
-and table; known member fallbacks are item, detail and chat. Unknown names return
-400. Tokens match `[A-Za-z0-9][A-Za-z0-9_-]*`; renderer tags must match the safe
-custom-element grammar `[a-z][a-z0-9]*(-[a-z0-9]+)+`.
+Named views resolve `renderer[view]` then known fallbacks (collection list/table;
+member item/detail/chat); unknown names return 400. Tokens match
+`[A-Za-z0-9][A-Za-z0-9_-]*`, tags `[a-z][a-z0-9]*(-[a-z0-9]+)+`.
 
-These hidden-from-OpenAPI routes return **minimal HTML shells**, not server-rendered
-records. They import `/core/NTT.js`, the base renderer and
-`/components/{resolved-tag}.js`. App renderers must exist at that conventional
-module path and import their own dependencies. The shells do not include the
-full app theme/navigation/auth UI. Record requests made by the shell still pass
-through backend authorization; serving the shell is not proof that a record
-exists or that the caller may read it.
+```text
+Where does the renderer get selected?
+  #Issue/1/@  → browser Router in the existing app shell
+  /Issue/1/@  → server resolves member tag → new HTML shell
+                                              │
+                                     browser mounts the tag
+                                              ↓
+                         GET /Issue/1 on cache miss → check record access
+```
 
-Do not confuse HTTP `/Issue/@` with client hash `#Issue/@`. Both use semantic view
-resolution, but the hash route mounts inside the existing app shell; see
-[routing](../../../docs/frontend/COMPONENTS.md#routing).
+These routes sit outside OpenAPI. Each returns a minimal shell that imports
+`/core/NTT.js`, the base renderer and `/components/{resolved-tag}.js`. Ship
+that module with its dependencies. Record lookup and authorization happen on
+the subsequent data request. To reuse app navigation, themes and permission
+initialization, link to [the hash route](../../../docs/frontend/COMPONENTS.md#routing)
+`#Issue/@`.
 
 ## Reference
-
-Python callable surface (existing APIs, not changes):
 
 ```text
 get_static_dir() -> Path

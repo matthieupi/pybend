@@ -1,23 +1,25 @@
 # Frontend test quickstart
 
-For building an application, use [Getting started](../../docs/GETTING_STARTED.md)
-and the [frontend guide](../../docs/frontend/ARCHITECTURE.md).
+From N3TX `tests/frontend/`, use a [prepared environment](README.md#prerequisites-and-commands).
 
-With local Node test dependencies available, from `tests/frontend/`:
-
-```bash
-npm test
-# Or one mocked integration group:
-npm test -- tests/integration/schema-bootstrap.test.js
+```text
+What needs to work?
+  ├─ schema → component in jsdom → Vitest (mocked network)
+  └─ page → live local app → disposable SQLite → Playwright
 ```
 
-With Playwright Chromium and the example app's Python dependencies available:
+Start with one mocked schema test or run the full Vitest suite:
+
+```bash
+npm test -- tests/integration/schema-bootstrap.test.js
+npm test
+```
+
+For browser coverage, run the core Playwright suite:
 
 ```bash
 npm run test:e2e
 ```
 
-The default browser lane starts isolated core app servers and temporary databases
-per worker. Do not start a server manually or use a live database. The
-[harness guide](README.md) explains interpreter selection, suite choices, readiness
-helpers, cleanup, output artifacts and troubleshooting boundaries.
+The [worker fixture](README.md#browser-isolation) starts and removes a server
+and temporary database per worker. Keep it isolated from live data.

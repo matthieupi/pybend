@@ -1,43 +1,34 @@
 # n3tx-files
 
-Optional File metadata, local byte storage, multipart upload/download, and typed
-method-argument materialization. Install `n3tx-files` in a Python 3.10+
-environment; declared dependencies are core and actors. Upload route registration
-also requires `python-multipart`, which this package does not declare. Install it
-explicitly in the application's environment. See [package metadata](pyproject.toml).
+Upload bytes through `POST /files/upload` and pass the returned `$id` to
+actions that accept `File`. **Stock downloads are public**, even with
+`public=False`. Set an explicit read policy before handling private data.
 
 ```text
-File(ActorModel) -> N3TX storage: metadata
-       |
-       +--------> FileStore: bytes
+201 upload response
+  ├─ $id = https://api.example/File/7 -> JSON argument {"file": <URL>}
+  ├─ id  = 7                          -> GET /File/7/download
+  └─ storage_key                      -> server-side byte lookup
 ```
 
-## Start here
+Use Python 3.10+, core and actors. Add `python-multipart` to the application
+environment for route registration; this package does not declare it.
 
-The [File guide](docs/file.md#provider-free-local-example) contains a complete
-temporary-storage upload/range-download/materialization example. It needs no
-server or external storage service. Importing `n3tx_files` registers the typed
-materializer; register File with application storage to mount its byte routes.
+```python
+from n3tx_files import (
+    File, FileStore, FileStat, LocalFileStore,
+    configure_file_store, get_file_store,
+)
+```
 
-| Export | Role |
+Importing the package enables typed argument resolution. Configure a single
+`FileStore` per process, then include `File` in `create_app(models=...)` to
+register metadata storage and mount the byte routes.
+
+| Guide | Contract |
 |---|---|
-| `File` | Actor-backed metadata record |
-| `FileStore` | Byte provider protocol |
-| `FileStat` | Key, size, SHA-256, content type |
-| `LocalFileStore` | Filesystem-backed implementation |
-| `configure_file_store` / `get_file_store` | Process-wide provider selection |
-
-## Important defaults
-
-- `File.__access__['read']` is `ANYONE`: metadata and downloads are public even
-  when `public=False`. That field is descriptive, not a privacy gate.
-- Upload requires an authenticated caller; update/delete require owner or admin.
-- Canonical URL resolution is local to the configured API; no automatic external
-  HTTP import or remote-file projection is shipped.
-- Metadata deletion is not blob deletion. Back up and reconcile both stores.
-- Typed dictionary inputs are validated as File data, not reloaded/authorized
-  records. Do not treat materialization or a local path as a security sandbox.
-
-Read [security and operations](docs/file.md#security-and-operations) before using
-private documents or accepting untrusted file inputs. Dynamic bytes belong on
-the package's API routes, never in the frontend static mount.
+| [Local example](docs/file.md#provider-free-local-example) | Temporary upload, range download and typed File input |
+| [Metadata and methods](docs/file.md#metadata-reference) | Fields, routes and authorization |
+| [Store protocol](docs/file.md#store-protocol) | Provider signatures and local byte lifecycle |
+| [Materialization](docs/file.md#typed-materialization) | Which inputs reload/authorize |
+| [Security and operations](docs/file.md#security-and-operations) | Public-read default and split-storage limits |

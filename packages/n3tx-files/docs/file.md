@@ -1,39 +1,36 @@
 # File capability: metadata, bytes, and materialization
 
-[Package](../README.md) · [Actor boundaries](../../n3tx-actors/docs/actor-model.md)
+Use multipart upload to save both bytes and metadata. Ordinary `File` CRUD
+changes only the `files` table. Keep the response `$id` for typed action
+inputs and use the numeric `id` for downloads.
 
 ## Concepts
 
-File is a normal storable ActorModel (`files`). Its metadata participates in
-schema, CRUD and model relationships. FileStore owns bytes separately; no blob
-column or alternate application CRUD layer is needed.
-
 ```text
-multipart upload -> authorize create -> FileStore.put_stream -> File.create
-                                                             |
-                                               metadata + canonical $id
-                                                             |
-download -> authorize read -> FileStore.open_stream <----------+
-typed File URL -> File.resolve -> authorized metadata instance
+multipart upload -> authorize create -> FileStore.put_stream
+                                          ↓ key, size, sha256
+                                      File.create(metadata)
+                                        ├─ saved -> 201 + File response
+                                        └─ failed -> bytes may remain
+
+download by id -> load row -> authorize read -> parse Range
+                                                 ├─ invalid -> 416
+                                                 └─ valid -> stream bytes
 ```
 
-`configure_file_store(store)` sets one process-wide provider. Without it,
-`get_file_store()` lazily creates LocalFileStore using `N3TX_FILE_STORE_DIR`
-(read at import time), default `.n3tx-files/blobs`. Do not configure different
-providers concurrently for separate apps in the same process.
+Call `configure_file_store(store: FileStore) -> None` before serving requests.
+Otherwise `get_file_store() -> FileStore` creates a `LocalFileStore` on first
+use. Set `N3TX_FILE_STORE_DIR` before import to override `.n3tx-files/blobs`.
 
 ## Provider-free local example
 
-Prerequisites: installed `n3tx-files`, `python-multipart` (required for route
-registration but not declared by this package), FastAPI's TestClient/httpx test
-dependency, and Python 3.10+. Save and run as a script in a fresh process. Storage is temporary,
-the token is generated locally for testing, and no real user, server, external
-provider or paid agent is contacted. Do not reuse the test secret in deployment.
+Run in a fresh process with `n3tx-files`, `python-multipart`, FastAPI TestClient
+and httpx. This uploads ten bytes with a synthetic caller, reads four bytes
+anonymously under the default policy, then passes the URL to an action.
 
 ```python
 import tempfile
 from pathlib import Path
-
 from fastapi.testclient import TestClient
 from n3tx_actors.models.actor_model import ActorModel
 from n3tx_core.app import create_app
@@ -43,158 +40,143 @@ from n3tx_core.utils.decorators import expose_route
 from n3tx_files import File, LocalFileStore, configure_file_store
 
 class Inspector(ActorModel):
-    __tablename__ = 'inspectors'
+    __tablename__ = "inspectors"
     __storable__ = False
 
     @staticmethod
-    @expose_route('/inspect', methods=['POST'], access=AUTHENTICATED)
+    @expose_route("/inspect", methods=["POST"], access=AUTHENTICATED)
     async def inspect_file(file: File) -> dict:
-        return {'filename': file.filename, 'size': file.size}
+        return {"filename": file.filename, "size": file.size}
 
 with tempfile.TemporaryDirectory() as directory:
     root = Path(directory)
-    configure_file_store(LocalFileStore(root / 'blobs'))
+    configure_file_store(LocalFileStore(root / "blobs"))
     app = create_app(
-        models=[File, Inspector],
-        storage=SQLiteStorage(str(root / 'files.db')),
-        static_dir=None,
-        jwt_secret='documentation-test-secret-not-for-production',
+        models=[File, Inspector], storage=SQLiteStorage(str(root / "files.db")),
+        static_dir=None, jwt_secret="documentation-test-secret-not-for-production",
     )
-    headers = {'x-access-token': create_token(1, 'test@example.com', 'user')}
+    headers = {"x-access-token": create_token(1, "test@example.com", "user")}
     with TestClient(app) as client:
-        denied = client.post('/files/upload', files={'upload': ('n.txt', b'0123456789')})
-        assert denied.status_code == 403
-        uploaded = client.post('/files/upload', headers=headers,
-            files={'upload': ('n.txt', b'0123456789', 'text/plain')})
+        uploaded = client.post("/files/upload", headers=headers,
+            files={"upload": ("n.txt", b"0123456789", "text/plain")})
         assert uploaded.status_code == 201
         record = uploaded.json()
         ranged = client.get(f"/File/{record['id']}/download",
-                            headers={'Range': 'bytes=2-5'})
-        assert ranged.status_code == 206 and ranged.content == b'2345'
-        inspected = client.post('/inspectors/inspect', headers=headers,
-                                json={'file': record['$id']})
-        assert inspected.status_code == 200
-        assert inspected.json() == {'filename': 'n.txt', 'size': 10}
-    print('upload, range and typed File verified')
+                            headers={"Range": "bytes=2-5"})
+        assert ranged.status_code == 206 and ranged.content == b"2345"
+        inspected = client.post("/inspectors/inspect", headers=headers,
+                                json={"file": record["$id"]})
+        assert inspected.json() == {"filename": "n.txt", "size": 10}
 ```
-
-The anonymous download is intentional: the built-in read policy is public.
-For an actual service, use the application's authenticated login/token flow and
-review privacy policy before uploading sensitive data.
 
 ## Metadata reference
 
-| Field | Default / constraint | Role |
-|---|---|---|
-| `filename` | Required nonempty string | Display/original filename |
-| `content_type` | `application/octet-stream` | Declared MIME type, not content inspection |
-| `size` | 0, nonnegative | Byte length |
-| `sha256` | `''` | Digest from upload |
-| `storage_key` | `''` | Provider key |
-| `origin` | None | Descriptive source |
-| `public` | False | Descriptive only; not used by read authorization |
-| `user_owner` | None | Upload assigns verified caller ID |
-| `meta` | Empty dictionary | Application metadata |
+| Field | Default / constraint |
+|---|---|
+| `filename` | Required nonempty string |
+| `content_type` | `"application/octet-stream"`; declared MIME, not inspected content |
+| `size` | `0`, nonnegative |
+| `sha256`, `storage_key` | `""`; populated by upload |
+| `origin` | `None`; descriptive source |
+| `public` | `False`; descriptive only |
+| `user_owner` | `None`; upload assigns verified caller ID |
+| `meta` | `{}` |
 
-Protected fields are `user_owner`, `storage_key`, `sha256`, `size`. Protection
-does not mean secrecy or uniform enforcement across direct Python, HTTP and raw
-TX. Do not expose generic metadata creation as a substitute for verified upload.
+**Restrict generic File CREATE separately.** It accepts client-supplied
+`storage_key`, `sha256` and `size` without verifying an upload. Route untrusted
+clients through `POST /files/upload`.
+
+Generated updates strip `user_owner`, `storage_key`, `sha256` and `size`.
+These fields remain visible. Guard direct Python and [raw TX writes](../../n3tx-actors/docs/actor-model.md#caller-arguments-and-protected-fields)
+separately.
 
 ## Routes and methods
 
 | Interface | Contract |
 |---|---|
-| `POST /files/upload` | Multipart field `upload`; authorize create, store bytes, create metadata; 201 |
-| `GET /files/{id}/download` | Authorize read on record; binary response |
-| `GET /File/{id}/download` | Same download handler |
-| `await File.resolve(ref, user=None)` | Canonical current-API File URL -> read-authorized record |
-| `await file.ensure_local(user=None)` | Local store only: `{path, sha256, size}`; no remote projection |
+| `POST /files/upload` | Multipart field `upload`; authorize create, write bytes then metadata; 201 with canonical response |
+| `GET /files/{id}/download`, `GET /File/{id}/download` | Authorize record read, return binary content |
+| `await File.resolve(ref: str, user=None)` | Read-authorized local File; POST class suffix `/resolve` with `{ref}` |
+| `await file.ensure_local(user=None) -> dict` | Local `{path, sha256, size}`; POST instance suffix `/ensure_local` |
+| `File.register_extra_routes(router, *, tag)` | Mount byte routes in either direct or actor HTTP |
 
-`register_extra_routes` installs the byte routes in direct and actor HTTP modes.
-These package-owned routes are direct binary/multipart adapters, not JSON TX
-transports. Their paths are hard-coded to `files`/`File`, so subclassing/renaming
-the model does not imply independently namespaced byte endpoints.
+Both HTTP modes mount the same direct byte handlers at fixed `files`/`File`
+paths. Subclasses share that namespace.
 
-Range support is a single inclusive `bytes=start-end`, open-ended `bytes=start-`,
-or suffix `bytes=-N`. Valid ranges return 206 with Content-Range; invalid or
-unsatisfiable ranges return 416. No range returns 200. Headers include stored
-size, SHA-256 ETag, attachment filename and `nosniff`; do not infer conditional
-GET, multi-range, MIME verification or filename sanitization from those headers.
+Without `Range`, downloads return 200. Request one inclusive range with
+`bytes=start-end`, `bytes=start-` or `bytes=-N` for 206 and `Content-Range`.
+Rejected ranges return 416. Conditional GET and multi-range are unsupported.
+Headers use stored size, SHA-256 ETag, attachment filename and `nosniff`
+without a `stat()` preflight. Validate filenames and MIME types on ingestion.
+
+```text
+Example payload   0 1 2 3 4 5 6 7 8 9
+bytes=2-5             └─────┘           206  bytes 2-5/10  -> 2345
+bytes=7-                        └───┘   206  bytes 7-9/10  -> 789
+bytes=-2                          └─┘   206  bytes 8-9/10  -> 89
+bytes=10-                             ↑ 416  past last byte
+```
 
 ## Store protocol
 
-```text
-async put_stream(source, *, key=None, meta=None) -> FileStat
-open_stream(key, *, start=None, end=None) -> AsyncIterator[bytes]
-async stat(key) -> FileStat
-async delete(key) -> None
-```
+| Signature | Result |
+|---|---|
+| `await put_stream(source, *, key: str \| None = None, meta: dict \| None = None)` | `FileStat(key, size, sha256, content_type="application/octet-stream")` |
+| `open_stream(key: str, *, start=None, end=None)` | `AsyncIterator[bytes]`; offsets inclusive |
+| `await stat(key: str)` | FileStat |
+| `await delete(key: str) -> None` | Remove bytes |
+| `LocalFileStore(root: str \| os.PathLike)` | Create root and `.tmp` |
+| `store.path_for(key: str) -> Path` | Resolve and reject escape outside root |
 
-LocalFileStore accepts bytes, bytearray, a local path or an object with sync/async
-`read()`. It does not accept arbitrary async iterators in the shipped helper.
-Writes pass through `.tmp`, compute SHA-256, then move to an explicit key or
-`<digest[:2]>/<digest>`. Default chunks are 1 MiB. `stat()` rereads/hashes bytes;
-it does not recover the original MIME type. Local filesystem operations are
-synchronous inside async methods and can block the event loop.
-
-`path_for()` resolves paths and rejects escape outside the root, including
-resolved symlink escape. This containment check is not protection against a
-hostile process racing filesystem changes. Keep the root writable only by trusted
-service accounts. Explicit keys can overwrite existing content; checksum-derived
-keys can be shared by multiple metadata rows.
+Pass bytes, a bytearray, a local path or an object with sync/async `read()`
+to `LocalFileStore.put_stream`. A bare async iterator is insufficient. The store
+hashes input through `.tmp` and moves it to `key` or `<digest[:2]>/<digest>`.
+Chunks default to 1 MiB. `stat()` rereads and hashes the file and returns the
+default MIME type. Filesystem work runs synchronously inside async methods.
 
 ## Typed materialization
 
-Importing `n3tx_files` registers a materializer through core's neutral hook.
+Importing `n3tx_files` registers a materializer for exact `File` annotations:
 
-| Incoming value for exact `File` annotation | Behavior |
+| Input | Behavior |
 |---|---|
-| Canonical URL string | `File.resolve` reloads and authorizes read |
-| File instance | Returned unchanged; no new authorization |
-| Dictionary | `File.model_validate`; no stored-record lookup/read authorization |
-| Other annotation/value | Not handled by this materializer |
+| URL string | `File.resolve`: reload and authorize read |
+| File instance | Return unchanged, no new authorization |
+| Dictionary | `File.model_validate`, no stored-record lookup or authorization |
+| Other annotation/value | Not handled |
 
-Plain strings are not auto-fetched. The registration matches exact File, not a
-promise for every subclass, union or collection annotation. URL resolution
-requires an absolute HTTP(S) entity ref targeting schema `File`, current
-`config.API_URL` base, and a nonnegative integer ID. Relative refs, another
-schema or another API base are rejected (400); missing row is 404, denied read
-403. Use the metadata response's `$id`, not a guessed table-name URL.
-
-`ensure_local()` only checks the configured LocalFileStore path exists. It does
-not itself authorize read or verify the stored checksum, and its `user` argument
-is unused. Do not return server filesystem paths to clients as in older examples.
-Dictionary/instance inputs are not proof of ownership; reject or re-resolve them
-at a reviewed application boundary before private byte processing.
+Use the upload `$id`: an absolute HTTP(S) URL under `config.API_URL` ending
+in `/File/<nonnegative integer>`. `resolve` rejects invalid references (400),
+missing rows (404) and denied reads (403). Plain strings, unions, subclasses
+and collection annotations skip the materializer.
 
 ## Security and operations
 
-| Risk | Required deployment decision |
-|---|---|
-| Public reads by default | Set and verify an explicit private-data policy; `public=False` is insufficient |
-| Upload resource use | Enforce size, rate, quota and concurrency limits; package has no explicit total-byte limit |
-| Untrusted content | Validate filenames/content types, scan/quarantine as needed; hashing is not malware detection |
-| Split persistence | Back up metadata DB and blob directory consistently; test restoration of both |
-| Failed metadata write | Bytes were already written; reconcile orphan blobs, no cross-store transaction |
-| Metadata deletion | No automatic FileStore.delete; implement reviewed retention/GC with shared-key awareness |
-| Local path disclosure | Restrict ensure_local and downstream processors; filesystem access is not a sandbox |
-| Process-wide provider | One configuration per process; do not mutate it during concurrent requests |
+```text
+Two identical uploads to LocalFileStore (default keys)
 
-Do not statically serve the blob directory. Keep credentials and files out of
-source/build inputs. Reconcile missing blobs and metadata size/checksum drift;
-downloads trust stored metadata and do not preflight `stat()`.
+files row 7 ── storage_key ──┐
+                             ├──> one checksum-addressed blob
+files row 8 ── storage_key ──┘
+
+File.delete(7)    -> row 8 still refers to the bytes
+store.delete(key) -> row 8 now points to missing bytes
+```
+
+| Boundary | Current contract |
+|---|---|
+| Read policy | `ANYONE`: metadata/downloads are public even when `public=False`; private files need an explicit verified policy |
+| Create/update/delete | Create requires authentication; update/delete require owner or admin |
+| Typed dict/instance input | Not proof of read access; re-resolve at the application boundary for private processing |
+| `ensure_local` | Checks local path existence only; ignores `user`, does not authorize read or verify checksum; keep paths server-side |
+| Upload | No total-byte quota/rate/concurrency limit; application owns resource and untrusted-content validation |
+| Split persistence | Bytes precede metadata; failures can orphan blobs; back up and reconcile both stores |
+| Deletion/overwrite | Metadata delete leaves bytes; explicit keys can overwrite; checksum keys can be shared, so GC must account for all references |
+| Filesystem | Resolved path containment is not protection against hostile filesystem races; restrict root writes |
+| Provider | One per process; do not replace during concurrent requests or statically serve its directory |
 
 ## Distributed extension boundary
 
-The shipped provider is local. Remote object-store providers can implement
-FileStore, but `ensure_local` projection/cache for those providers is not
-implemented. `File.resolve` does not fetch remote File URLs.
-The [two-node test](../src/n3tx_files/tests/test_distributed_nodes.py) uses a
-test-only gateway/client forwarding uploads/downloads between ASGI apps. It is
-an extension demonstration, **not** a shipped distributed provider or automatic
-remote materializer. Review remote authorization, egress, buffering and cleanup
-before implementing such an extension.
-
-Evidence: [file.py](../src/n3tx_files/file.py), [store.py](../src/n3tx_files/store.py),
-[routes.py](../src/n3tx_files/routes.py), [materialize.py](../src/n3tx_files/materialize.py),
-[address.py](../src/n3tx_files/address.py), [tests](../src/n3tx_files/tests/).
+Implement `FileStore` to change where bytes live. `ensure_local` requires
+`LocalFileStore` and `File.resolve` accepts local URLs only. The gateway in
+the [two-node test](../src/n3tx_files/tests/test_distributed_nodes.py) is a test fixture.

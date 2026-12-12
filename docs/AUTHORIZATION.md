@@ -1,217 +1,159 @@
 # Authorization & Authentication
 
-`n3tx_core.authorize` contains JWT helpers and composable access rules. It has
-no N3TX model imports. Entrypoints supply identity and resource context; a model
-declaration alone does not protect every way of calling Python code.
+To keep records private, restrict both individual reads and collection queries.
+Direct HTTP checks a member against a rule but selects list rows using SQL alone.
+Test both routes as the owner, another user and an anonymous caller.
 
 ## Quick Start
 
-Use the [tutorial](GETTING_STARTED.md) for a complete tested policy: users can
-register/login, read their own identity, and create/read/update/delete their own
-issues; labels are public. It deliberately avoids a broad authenticated list
-policy because of the direct-list limitation below.
-
-## Authentication (JWT)
-
-BaseUser login verifies a bcrypt hash and returns `{token, user}`. The client sends
-`x-access-token: <JWT>`. Middleware verifies a supplied token and installs its
-payload as `request.state.user`; invalid/expired tokens return 401. **A missing
-token is not rejected by middleware**: it installs empty identity and continues.
-Static asset extensions bypass token processing.
-
-Tokens contain `user_id`, `email`, `role`, `iat`, `exp`. Roles are a login-time
-snapshot, not reloaded on every request. Changing a user's stored role does not
-retroactively change existing claims. Secret rotation invalidates old tokens;
-the basic helpers do not provide a per-token revocation service.
-
-Set `N3TX_JWT_SECRET` before bootstrap, or pass `jwt_secret` explicitly. Factory
-`jwt_expiry_hours` defaults to 24; pass it explicitly when changing expiry.
-
-⚠️ `BaseUser.register_user()` is explicitly ANYONE and assigns **admin** under
-global DEBUG. Use `N3TX_DEBUG=false`. `debug=False` does not reset an already true
-global config. User model `__access__` does not override the inherited method's
-explicit ANYONE rule. Closing registration requires a deliberate application
-method/policy change, not just a wildcard on generic CRUD.
-
-Generic User writes can allow role or password-hash manipulation if you grant
-them. The tutorial denies generic create/update/delete and uses inherited auth
-methods. BaseUser does not supply email verification, password-reset workflow,
-rate limiting or concurrent uniqueness enforcement.
-
-For a narrow generic User update, a custom rule can inspect `AccessContext.patch`
-on direct generated PUT and combine an exact field allowlist with ownership and
-role policy. This does not make all generic User writes safe automatically.
-
-## Authorization (ABAC)
-
-### Declaring Access Rules on Models
-
-Resolution order is exact action key, `'*'`, then AUTHENTICATED. `read` and `list`
-are separate actions; setting one does not configure the other.
+For owner-only records, import `NEVER`, `AUTHENTICATED` and `OWNER` from
+`n3tx_core.authorize` and add these declarations to a storable model:
 
 ```python
 __owner_field__ = 'user_owner'
 __protected_fields__ = {'user_owner'}
 __access__ = {
-    '*': NEVER,
-    'create': AUTHENTICATED,
-    'read': OWNER, 'list': OWNER,
-    'update': OWNER, 'delete': OWNER,
+    '*': NEVER, 'create': AUTHENTICATED,
+    'read': OWNER, 'list': OWNER, 'update': OWNER, 'delete': OWNER,
 }
+user_owner: int = 0
 ```
 
-This is a class-body fragment; import rules from `n3tx_core.authorize` and declare
-`user_owner: int = 0`. Ownership must be assigned by trusted code, not a client
-claim. In direct generated create, protected `user_owner` is injected from JWT.
-Generated update strips all protected fields. Other protected fields are not
-generically stripped on create; define defaults/validators and policies accordingly.
+An anonymous caller sees an empty collection and gets 403 on an existing member.
+The [tutorial](GETTING_STARTED.md#test-your-api) shows the requests.
+
+## Authentication (JWT)
+
+| Boundary | Contract |
+|---|---|
+| Login | BaseUser verifies bcrypt; returns `{token, user}` |
+| Header | `x-access-token: <JWT>` |
+| Middleware | Verified payload becomes `request.state.user`; missing token gives empty identity, invalid/expired token gives 401 |
+| Claims | `user_id`, `email`, `role`, `iat`, `exp` |
+| Expiry | Factory defaults to 24 hours; pass `jwt_expiry_hours` explicitly to change it |
+| Revocation | Roles are login-time snapshots; stored role changes do not revoke claims. Secret rotation invalidates old tokens; no per-token revocation service |
+
+Set a private `N3TX_JWT_SECRET` before import or pass `jwt_secret` at bootstrap.
+Static asset extensions bypass token processing. Keep private files outside
+the static roots.
+
+**Registration is public (`ANYONE`) and grants admin under global DEBUG.**
+Set `N3TX_DEBUG=false` before import; factory `debug=False` does not reset a
+previously true global. A model wildcard does not override registration's explicit
+method rule. Closing registration requires changing that method/policy.
+
+Deny generic User writes that could change a role or password hash. Add email
+verification, password recovery, throttling and password requirements as needed.
+Registration checks for duplicate emails before writing; concurrent requests
+can pass the same check.
+
+## Authorization (ABAC)
+
+### Declaring Access Rules on Models
+
+The resolver tries the action name, then `'*'`, then `AUTHENTICATED`. The
+example denies unspecified actions. On direct create, authenticated identity
+overrides protected `user_owner` after input validation, hence the default `0`.
+Other protected fields can still be supplied on create. Direct PUT strips them all.
 
 ### Patch-Aware Direct Updates
 
-Direct generated PUT supplies `AccessContext.patch` after alias canonicalization,
-metadata (`$id`, `$schema`) removal, and `id`/protected-field stripping. Policy
-sees canonical keys with incoming values, before model validation/coercion;
-unknown keys remain visible. Alias conflicts return 400 before policy, including
-on protected fields. The authorized effective patch is the input passed to the
-ordinary model update boundary, not a separately reconstructed request.
-
-The stripped patch must be unchanged by a second native canonicalization.
-Overlapping aliases that would redirect its keys inside the model update return
-400 before policy, even for admins. Stable patches on such schemas still follow
-normal policy. This check covers string aliases and `AliasChoices` without
-discarding unknown keys or allowing protected fields to reappear downstream.
-
-The patch is deep-copied with a read-only outer mapping. Empty effective input
-is `{}` and still requires authorization; permissive policies retain the existing
-no-op. Rules restricting updates to one field should require exactly that
-nonempty key set in addition to ownership/role checks. Raw protected-field
-attempts are not retained: adding a protected key cannot change it, but does not
-itself cause denial when the remaining effective patch is allowed.
-
-Other entrypoints default to `patch=None`, including direct actions and actor/tool
-contexts. Patch-dependent policies must **deny when absent**; this change does
-not expand actor transport guarantees or authorize direct Python CRUD. Identity
-still comes from middleware, never body-supplied `user` or `context`. See the
-[AccessContext contract](../packages/n3tx-core/docs/authorization.md#accesscontext).
+To allow an owner to change only certain fields, inspect
+[`ctx.patch`](../packages/n3tx-core/docs/authorization.md#accesscontext).
+[Direct PUT](API_CRUD_ENDPOINTS.md#update-resource) supplies canonical keys
+after removing protected fields. Fail closed when `patch` is `None`, as on
+other entrypoints.
 
 ### Declaring Access Rules on Methods
 
-`@expose_route(..., access=OWNER)` takes precedence over model fallback. Without
-explicit access, the direct route resolves policy using the **Python method
-name**, not its URL suffix. Reserved `user` is injected from identity, never read
-from the body. See [custom endpoints](API_CUSTOM_ENDPOINTS.md).
+Explicit `@expose_route(access=...)` wins; otherwise policy uses the Python method
+name. Reserved `user` comes from middleware, never request-body identity.
+An action must authorize any additional resources its body accesses.
 
 ### Built-in Rules
 
-| Rule | Evaluation | List behavior |
-|---|---|---|
-| ANYONE | Always true | Unrestricted |
-| NEVER | Always false | Empty result |
-| AUTHENTICATED | Identity has user_id | Unrestricted SQL, including anonymous direct list requests |
-| OWNER | Authenticated owner matches resource | Owner-column filter; anonymous returns empty |
-| ROLE('admin', 'moderator') | Authenticated role in set | Unrestricted if matched, empty otherwise |
-| Where(status='published') | Resource attribute condition | Matching SQL condition |
-
-OWNER with no resource returns true for an authenticated caller. Where with no
-resource also returns true. These are not ownership/attribute checks on an
-arbitrary create payload or class action.
+Choose a [rule](../packages/n3tx-core/docs/authorization.md#access-rules) for
+the available context. Create and class actions have no existing resource:
+`OWNER` checks authentication there and `Where` accepts without inspecting input.
 
 ### Composing Rules
 
-`|` is OR, `&` is AND, `~` is NOT. Evaluation and SQL generation are separate
-contracts. `AUTHENTICATED & Where(...)` does not fix the direct-list identity
-gap because AUTHENTICATED's SQL fragment is still `1=1`.
+`OWNER | ROLE('admin')` admits either group. Use `&` to require both conditions
+or `~` to negate one. Verify the SQL result too: `AUTHENTICATED & Where(...)`
+still admits anonymous direct list queries matching the predicate.
 
 ### The Where Rule
 
-Equality and `__lt`, `__gt`, `__lte`, `__gte`, `__ne`, `__in` are supported.
-`__contains` adds literal, case-sensitive substring matching. SQL generation
-delegates to `utils.where.compile_where`, also used by `Model.list(where=...)`.
-The compiler requires the context's model to declare each referenced field,
-validates identifier/operator syntax, and binds scalar values separately.
-Unknown fields/operators and unsupported values raise `ValueError`; custom
-rule contexts must supply the actual model rather than a placeholder class.
-NULL equality uses `IS NULL` (inequality uses `IS NOT NULL`). Other comparisons
-and membership retain SQLite NULL semantics; test composite/negated rules
-against actual rows rather than assuming Python/SQL NULL parity.
-Caller `list(where=...)` rejects private/dunder, hidden, and excluded fields.
-Write-protected readable fields support filtering and ordering without granting
-write access or bypassing row policies.
-Trusted `Where` policies can use hidden/excluded declared fields
-through the compiler's internal `public=False` option; this flag is never an HTTP
-or LIST parameter. All callers retain identifier/operator validation and bound
-values. Contains requires a text field. These query restrictions are not response
-redaction or a general model-value coercion mechanism.
-
-`$or` accepts nonempty condition objects as alternatives, nested at most eight
-levels. Ordinary sibling fields remain AND conditions. Public list predicates,
-including OR groups, are ANDed with the trusted row-policy SQL; alternatives
-never replace authorization. Native browser action presentation also honors
-serialized `NEVER` rules, including logical compositions. Browser presentation
-is not the backend permission boundary.
+`Where(**conditions)` shares the [native predicate syntax](API_CRUD_ENDPOINTS.md#list-resources).
+Trusted policy may reference hidden/excluded declared fields through internal
+`public=False`; callers cannot select that flag. Names/operators remain validated
+and values bound. SQLite NULL semantics can differ from Python evaluation,
+especially in negated/composite predicates.
 
 ## Architecture
 
-| Entrypoint | Enforcement boundary | Important limit |
+| Entrypoint | Enforcement | Limit |
 |---|---|---|
-| Public schema / HTML shell | No entity policy evaluation | Metadata and presentation are discoverable |
-| Direct create/read/update/delete | DefaultResolver.authorize | Trusted internal calls bypass this |
-| Direct list | DefaultResolver.sql_filter_for | No separate authorize call; AUTHENTICATED and None-filter gaps |
-| Direct exposed action | Explicit access or resolver, then reserved caller injection | Internal reads/writes need their own target policy |
-| Actor HTTP | NetworkAPI interceptor plus actor handlers | Verify configured adapter, list and method paths separately |
-| Raw TX | Actor dispatch/handler path | Does not necessarily traverse HTTP request interceptors |
-| Agent tool | Tool selection then TX execution | Discovery is not authorization; caller propagation must be tested |
-| Direct Python CRUD | No automatic route policy | Trusted application boundary |
-| Hydrated/populated child | Storage/serialization | Not independently equivalent to a child HTTP read check |
-
-This is a boundary map, not a blanket transport security certification. Consult
-[Actors](ACTORS.md) and [agent tool discovery](../packages/n3tx-agents/docs/tool-discovery.md)
-before enabling those paths.
+| Schema / HTML shell | Public discovery/presentation | No entity access grant |
+| Direct create/read/update/delete | Resolver authorization | Python calls bypass it |
+| Direct list | SQL policy only | AUTHENTICATED / None-filter gaps below |
+| Direct action | Explicit rule or resolver, caller injection | Body operations need target checks |
+| Actor HTTP | NetworkAPI interceptor and handlers | Check each configured adapter/path |
+| Raw TX | Actor handler/dispatch | May bypass HTTP interceptors |
+| Agent tool | TX execution | Discovery grants no permission |
+| Python CRUD | Trusted application code | No automatic route policy |
+| Hydrated/populated child | Storage/serialization | No independent child HTTP read check |
 
 ### Request Lifecycle
 
 ```text
-HTTP identity middleware -> request.state.user
-    -> direct member/action: AccessContext -> evaluate -> allow or 403
-    -> direct list: AccessContext -> SQL filter -> matching rows
+Direct API request (JWT path)
+  ├─ invalid or expired token → 401
+  └─ valid token or no token → request.state.user (claims or {})
+      └─ AccessContext
+          ├─ member/action → evaluate → allow or 403
+          └─ list → SQL filter → matching rows (no per-row evaluate)
 ```
 
 ### SQL Pushdown
 
-SQL filtering avoids loading all rows, but its current fallback is not fail-closed.
-`DefaultResolver.sql_filter_for()` calls only `rule.sql_filter(ctx)`.
-AUTHENTICATED returns `('1=1', [])`; a non-filterable rule returns None, meaning
-no WHERE restriction. Composite AND/OR returns None when a child cannot produce
-SQL. There is no automatic per-row Python fallback in the direct list handler.
+Direct lists call `DefaultResolver.sql_filter_for()` without evaluating individual
+rows. The resulting condition applies before counting and paging.
 
-Do not use an evaluate-only custom rule to protect lists. Implement a correct
-filter or deny/avoid the list exposure until the framework supports the policy.
-Test anonymous, wrong-role, wrong-owner, empty and paginated results.
+| List rule | What a caller can see |
+|---|---|
+| `OWNER` | Only the caller's rows; none anonymously |
+| `AUTHENTICATED` | All rows, **even anonymously**: SQL is `1=1` |
+| Custom rule returning `None` for SQL | Unrestricted; AND/OR also return `None` if a child does |
+| `FOLLOWER` | An authenticated caller missing `following` gets all rows; supply the graph before using this rule |
+
+Compare both `data` and `meta.total` for anonymous and other-user requests.
 
 ### Schema Exposure
 
-Rules serialize into schema for UI adaptation. `ui.display`, `ui.protected` and
-field `access` hints are not general backend field-redaction/write enforcement.
-Use appropriate exclusion, policies and response design for secrets. Child
-hydration must not leak data through a less-restricted parent.
+Hiding a field in a form or schema leaves response and write checks separate.
+Exercise both paths with the same caller. A readable parent can reveal a
+private child:
+
+```text
+GET child  → child read policy denies → 403
+GET parent → hydrate or populate child → parent read policy allows
+             └─ no separate child read check → child data may appear in 200
+```
 
 ### The Resolver Protocol
 
-The protocol provides `resolve_rule`, `authorize`, `sql_filter_for`. See
-[package API](../packages/n3tx-core/docs/authorization.md). The current app factory
-does not expose a global resolver injection parameter; direct routes and actor
-components construct resolvers independently. Replacing one module variable is
-not a supported all-entrypoint policy migration.
+`resolve_rule`, `authorize`, `sql_filter_for` are the extension interface.
+The app factory has no global resolver injection parameter; direct routes and
+actor components construct resolvers independently.
 
 ## Extending the System
 
-Custom rules implement evaluation, SQL filtering and schema serialization where
-needed. Keep them independent of frontend controls. Test direct HTTP, enabled
-actor/tool paths, nested exposure and internal actions. A service token is a
-separate trust grant because it permits forwarded user context; see
-[remote trust](../packages/n3tx-actors/docs/network-adapters.md#remotematrix-and-remoteref).
+Implement evaluation, SQL filtering and serialization for custom rules. Verify
+every enabled transport. Service-token forwarding introduces a separate trust
+boundary: [remote adapters](../packages/n3tx-actors/docs/network-adapters.md#remotematrix-and-remoteref).
 
 ## Reference
 
-Canonical details: [authorization API](../packages/n3tx-core/docs/authorization.md),
-[BaseUser](MODELS.md#baseuser), [operations checklist](OPERATIONS.md).
+[Rule API](../packages/n3tx-core/docs/authorization.md) ·
+[Actions](API_CUSTOM_ENDPOINTS.md) · [Operations](OPERATIONS.md)

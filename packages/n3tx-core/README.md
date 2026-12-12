@@ -1,8 +1,8 @@
 # n3tx-core
 
-Models, schema and response pipelines, SQLite storage, authorization, generated
-FastAPI routes, and the non-visual JavaScript runtime. Core has no dependency on
-the other N3TX packages.
+Build a FastAPI service from Python models with SQLite, access rules and
+generated schemas. Core also includes the non-visual JavaScript runtime and
+works without other N3TX packages.
 
 ## Installation
 
@@ -17,8 +17,8 @@ the repository root. Install `n3tx-ui` separately for native visual components.
 
 ## Quick Start
 
-This is a public, read-only catalog. It intentionally denies HTTP writes and
-does not provision authentication users. Save as `main.py`:
+Save this catalog as `main.py` in a new directory. The API allows public reads
+and lists. The wildcard denies writes.
 
 ```python
 from n3tx_core.app import create_app
@@ -34,30 +34,31 @@ class Entry(ProtoModel):
 app = create_app(models=[Entry], storage='sqlite:///catalog.db', debug=False)
 ```
 
-Run `python -m uvicorn main:app --host 127.0.0.1 --port 5000` with
-`N3TX_DEBUG=false` and `N3TX_API_URL=http://localhost:5000` set before import.
-`GET /Entry` returns schema; `GET /entries` returns an initially empty list.
-For a writable app with users, relations and UI, use the
-[complete tutorial](../../docs/GETTING_STARTED.md).
+Start on loopback with a disposable database and a fresh signing key:
+
+```sh
+export N3TX_DEBUG=false N3TX_API_URL=http://localhost:5000
+export N3TX_JWT_SECRET="$(python -c 'import secrets; print(secrets.token_urlsafe(48))')"
+python -m uvicorn main:app --host 127.0.0.1 --port 5000
+```
+
+Registration creates `catalog.db`. In another terminal, try
+`curl http://localhost:5000/Entry` and `curl http://localhost:5000/entries`.
+
+```text
+Fresh catalog, no token
+  ├─ GET /Entry → schema (look for properties.name)
+  ├─ GET /entries → list: ANYONE → 200 []
+  └─ POST /entries {"name":"Pen"} → create falls back to *: NEVER → 403
+```
+
+For writes, users, relationships and UI, follow the
+[issue tracker tutorial](../../docs/GETTING_STARTED.md).
 
 ## API Reference
 
-| Import | Purpose |
-|---|---|
-| `n3tx_core.models.proto_model.ProtoModel` | Fields, schema and response serialization |
-| `n3tx_core.models.base_user.BaseUser` | Inherited registration/login and password hashing |
-| `n3tx_core.models.ref.Ref` | Typed HTTP(S) entity URL |
-| `n3tx_core.models.storable_mixin.StorableMixin` | Injected CRUD and save operations |
-| `n3tx_core.app.create_app`, `N3TXApp` | FastAPI construction |
-| `n3tx_core.utils.decorators.expose_route` | Domain-action exposure |
-| `n3tx_core.utils.registrar.register_model` | Storage-backed registration |
-| `n3tx_core.storage.sqlite_storage.SQLiteStorage` | SQLite backend |
-| `n3tx_core.authorize` | Rules, context, resolver and JWT helpers |
-
-`ViewableMixin` belongs to `n3tx_ui`, not core. Use package-qualified imports to
-make optional dependencies visible. See [Models](../../docs/MODELS.md) for
-annotation rewriting and [Authorization](../../docs/AUTHORIZATION.md) for the
-direct-list policy limitation. Direct Python CRUD does not enforce HTTP policy.
+[Python imports](../../docs/API_REFERENCE.md) · [Model signatures](../../docs/MODELS.md) ·
+[HTTP routes](../../docs/API_INDEX.md) · [Enforcement boundaries](../../docs/AUTHORIZATION.md)
 
 ## Deep Dives
 
