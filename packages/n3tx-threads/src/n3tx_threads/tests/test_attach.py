@@ -77,8 +77,51 @@ def _rows():
     """Read all canonical rows, including archives, as detached snapshots."""
     return {
         row.id: deepcopy(row.model_dump(mode="json"))
-        for row in TTX.list(archived=True)
+        for archived in (False, True)
+        for row in TTX.list(archived=archived)
     }
+
+
+@pytest.mark.parametrize("model", [TTX, Thread])
+def test_archive_selector_is_exact_before_counts_and_pages(attach_db, model):
+    """Canonical and exact-kind views select one archive state at a time."""
+    active = Thread.create(_draft(Thread, archived=False))
+    other_kind = Message.create(_draft(Message))
+    first = Thread.create(_draft(Thread))
+    second = Thread.create(_draft(Thread))
+    archive_ids = [first.id, second.id]
+    if model is TTX:
+        archive_ids.insert(0, other_kind.id)
+    else:
+        assert Thread.get(other_kind.id, archived=True) is None
+
+    assert model.get(active.id).id == active.id
+    assert model.get(active.id, as_dict=True)["archived"] is False
+    assert model.get(active.id, archived=True) is None
+    assert model.get(first.id) is None
+    loaded = model.get(first.id, archived=True)
+    assert type(loaded) is model and loaded.id == first.id
+    assert model.get(first.id, as_dict=True, archived=True)["archived"] is True
+    assert [row.id for row in model.list()] == [active.id]
+    assert [row.id for row in model.list(archived=True, order_asc="id")] == (
+        archive_ids
+    )
+    page = model.list(archived=True, order_asc="id", limit=1, offset=1)
+    assert [row.id for row in page["data"]] == archive_ids[1:2]
+    assert page["meta"] == {
+        "total": len(archive_ids), "limit": 1, "offset": 1,
+        "has_more": len(archive_ids) > 2,
+    }
+
+    filtered = model.list(where={"archived": True, "id": first.id})
+    assert [row.id for row in filtered] == [first.id]
+    assert model.list(archived=True, where={"archived": False}) == []
+    assert model.list(where={"$or": [{"archived": True}]}) == []
+    for invalid in (None, 0, 1, "true"):
+        with pytest.raises(TypeError, match="archived"):
+            model.get(first.id, archived=invalid)
+        with pytest.raises(TypeError, match="archived"):
+            model.list(archived=invalid)
 
 
 def _insert_sequence(database):
@@ -344,6 +387,8 @@ def test_nonfinite_entry_time_remains_model_validation(attach_db, timestamp):
 
 
 # Changelog (Python has no native block-comment syntax).
+# - 2026-12-04: Check exact archive selection in canonical and typed storage.
+#   Snapshot both states when proving ATTACH leaves existing evidence intact.
 # - 2026-11-11:
 #   - Cover generic ATTACH cloning, native persistence, fresh parents,
 #     Thread-only state/cache effects, nested Thread snapshots and rejection.

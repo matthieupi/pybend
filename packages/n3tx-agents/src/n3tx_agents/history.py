@@ -2,7 +2,7 @@
 
 API: create_history declares a protected agent root; get_history and
 authorize_history reload it under native owner/admin policy; chat_history
-decodes complete incoming SDK dictionaries in insertion order.
+decodes active incoming SDK dictionaries in insertion order.
 
 Boundary: scope is immutable nullable metadata, never a business permission
 grant. Retained history does not depend on a surviving business record.
@@ -50,7 +50,7 @@ def authorize_history(
     # 0. Saved declaration and explicit scope presence distinguish agent roots.
     if not isinstance(ttx, TTX) or ttx.id <= 0:
         raise ValueError("History requires a saved TTX owner")
-    owner = TTX.get(ttx.id, archived=True)
+    owner = TTX.get(ttx.id) or TTX.get(ttx.id, archived=True)
     if owner is None:
         raise ValueError("History owner is unavailable")
     if owner.meta.get("agent_history") is not True or "scope" not in owner.data:
@@ -85,7 +85,7 @@ def get_history(ttx_ref: str, *, user, action: str = "read") -> TTX:
         or ttx_ref != public_id_url(ident, target_cls=TTX)
     ):
         raise ValueError("A canonical local TTX reference is required")
-    owner = TTX.get(ident, archived=True)
+    owner = TTX.get(ident) or TTX.get(ident, archived=True)
     if owner is None:
         raise ValueError("History owner is unavailable")
     return authorize_history(owner, user=user, action=action)
@@ -120,14 +120,14 @@ def create_history(target, *, user, scope: Ref | None = None) -> TTX:
 
 
 def chat_history(ttx: TTX) -> list:
-    """Decode full incoming codec messages; callers own access authorization."""
+    """Decode active incoming codec records; callers own authorization."""
     # 0. Require a saved owner, but do not silently mutate or repair evidence.
     if not isinstance(ttx, TTX) or ttx.id <= 0:
         raise ValueError("History requires a saved TTX owner")
-    if TTX.get(ttx.id, archived=True) is None:
+    if not (TTX.get(ttx.id) or TTX.get(ttx.id, archived=True)):
         raise ValueError("History owner is unavailable")
     records = TTX.list(
-        where={"target": f"ttx/{ttx.id}"}, order_asc="id", archived=True,
+        where={"target": f"ttx/{ttx.id}"}, order_asc="id",
     )
     # 1. Insertion order preserves checkpoints independently of event clocks.
     return list(ModelMessagesTypeAdapter.validate_python([
@@ -137,5 +137,6 @@ def chat_history(ttx: TTX) -> list:
 
 
 # Changelog (Python has no block-comment syntax).
+# - 2026-12-04: Replay active SDK records; resolve known archived roots by ID.
 # - 2026-11-11: Centralize TTX-only agent root policy and full SDK decoding;
 #   preserve nullable scope, owner/admin access and deleted-source audits.

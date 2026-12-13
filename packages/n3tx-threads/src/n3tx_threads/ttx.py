@@ -120,7 +120,7 @@ def _refresh_latest(target: str) -> None:
     root_id = int(target.split("/")[1])
     if root_id > 2**63 - 1:
         return
-    root = TTX.get(root_id, archived=True)
+    root = TTX.get(root_id) or TTX.get(root_id, archived=True)
     if root is None or root.kind != "Thread":
         return
     # 1. Keep one visible direct snapshot, excluding nested Thread containers.
@@ -282,7 +282,9 @@ class TTX(ActorModel, auto_register=False):
         # 1. Validate the persisted identity before routing or interception.
         if not isinstance(tx, TX):
             raise TypeError("Expected a TX envelope")
-        saved = TTX.get(target.id, archived=True) if target.id > 0 else None
+        saved = None
+        if target.id > 0:
+            saved = TTX.get(target.id) or TTX.get(target.id, archived=True)
         if saved is None:
             raise ValueError("send requires a saved canonical TTX")
         # 2. Require the native path that qualifies once and reaches Matrix.
@@ -364,7 +366,9 @@ class TTX(ActorModel, auto_register=False):
         entries replace latest. Outbound entries preserve the parent's read
         state. Writes are not atomic and no recursive cache update occurs."""
         # 0. Require a live canonical parent, including archived rows.
-        root = TTX.get(self.id, archived=True) if self.id > 0 else None
+        root = None
+        if self.id > 0:
+            root = TTX.get(self.id) or TTX.get(self.id, archived=True)
         if root is None:
             raise MethodError("ATTACH requires a saved TTX parent", 400)
         if not isinstance(entry, TTX):
@@ -411,10 +415,10 @@ class TTX(ActorModel, auto_register=False):
         peer_id = _local_user(peer, users)
         if peer_id == owner_id:
             raise MethodError("A conversation requires a different peer", 400)
-        # 1. Reuse both archive states; pair predicates run before selection.
-        roots = Thread.list(
-            where={"source": peer, "target": owner, "user_owner": owner_id},
-            archived=True, limit=1,
+        # 1. Prefer an active pair; check the archive before allocating a root.
+        where = {"source": peer, "target": owner, "user_owner": owner_id}
+        roots = Thread.list(where=where, limit=1)["data"] or Thread.list(
+            where=where, archived=True, limit=1,
         )["data"]
         if roots:
             root = roots[0].ttx()
@@ -430,7 +434,9 @@ class TTX(ActorModel, auto_register=False):
         """Reload a saved Thread and enforce ownership on every transport."""
         # 0. Raw Matrix may omit HTTP policy fallback; enforce domain ownership.
         users, owner_id, owner = _caller(user)
-        root = TTX.get(self.id, archived=True) if self.id > 0 else None
+        root = None
+        if self.id > 0:
+            root = TTX.get(self.id) or TTX.get(self.id, archived=True)
         if root is None or root.kind != "Thread":
             raise MethodError("A saved Thread root is required", 404)
         if root.user_owner != owner_id or root.target != owner:
@@ -470,7 +476,8 @@ class TTX(ActorModel, auto_register=False):
         )
         # 2. Route through Matrix directly to avoid TTX actor source prefixes.
         await router.send(wire)
-        return TTX.get(root.id, archived=True).model_response()
+        saved = TTX.get(root.id) or TTX.get(root.id, archived=True)
+        return saved.model_response()
 
     @expose_route("/mark_read", methods=["POST"])
     def MARK_READ(self, user: dict | None = None) -> dict[str, object]:
@@ -585,10 +592,12 @@ class TTX(ActorModel, auto_register=False):
         cls, id: int, as_dict: bool = False, populate=None,
         *, archived: bool = False,
     ) -> TTX | dict | None:
-        """Load a visible row; archived=True includes both archive states.
+        """Load a row in exactly the requested archive state.
 
         as_dict preserves canonical storage dictionaries with a decoded archive
         boolean, even for typed lookup. Typed population remains unsupported."""
+        if type(archived) is not bool:
+            raise TypeError("archived must be a boolean")
         if cls is TTX:
             record = super(TTX, TTX).get(
                 id, as_dict=as_dict, populate=populate,
@@ -601,7 +610,7 @@ class TTX(ActorModel, auto_register=False):
                 hidden = record["archived"]
             else:
                 hidden = getattr(record, "archived", False)
-            return None if hidden and not archived else record
+            return record if hidden is archived else None
         if populate is not None:
             raise TypeError("Use canonical TTX.get for native population")
         # 0. Decode only after checking the canonical discriminator.
@@ -628,15 +637,21 @@ class TTX(ActorModel, auto_register=False):
 
         Typed content fields are not queryable. Canonical TTX compiles where
         within trusted SQL, archive and exact-kind restrictions before counts.
-        archived=False hides archived rows; True includes both states."""
-        # 0. Archive visibility is a SQL restriction before native counts.
-        if not archived:
-            clause, params = "archived = ?", [False]
-            if sql_filter is not None and sql_filter[0]:
-                clause = f"({sql_filter[0]}) AND {clause}"
-                params = list(sql_filter[1] or []) + params
-            sql_filter = (clause, params)
+        False defaults to active; an exact top-level where.archived can select
+        the archive instead. True requires archived rows even with extra
+        predicates. No query selects both states."""
+        if type(archived) is not bool:
+            raise TypeError("archived must be a boolean")
         if cls is TTX:
+            # 0. Native where can supply the exact state instead of the default.
+            if archived or not (
+                isinstance(where, dict) and type(where.get("archived")) is bool
+            ):
+                clause, params = "archived = ?", [archived]
+                if sql_filter is not None and sql_filter[0]:
+                    clause = f"({sql_filter[0]}) AND {clause}"
+                    params = list(sql_filter[1] or []) + params
+                sql_filter = (clause, params)
             return super(TTX, TTX).list(
                 sql_filter=sql_filter, limit=limit, offset=offset,
                 populate=populate, ids=ids,
@@ -652,7 +667,7 @@ class TTX(ActorModel, auto_register=False):
         records = TTX.list(
             sql_filter=(clause, params), limit=limit, offset=offset, ids=ids,
             order_asc=order_asc, order_desc=order_desc, where=where,
-            archived=True,
+            archived=archived,
         )
         # 1. Preserve native metadata; only data rows become typed views.
         if isinstance(records, dict):
@@ -679,13 +694,13 @@ class TTX(ActorModel, auto_register=False):
                 supplied = id_or_data if data is None else data
                 if not id:
                     raise ValueError("Cannot update unsaved TTX without an id")
-            current = TTX.get(id, archived=True)
+            current = TTX.get(id) or TTX.get(id, archived=True)
             if current is None:
                 return None
             native = StorableMixin.__dict__["update"].__get__(current, TTX)
             result = native(supplied)
             # 1. Native's final get hides archived rows; return the actual row.
-            saved = TTX.get(id, archived=True)
+            saved = result or TTX.get(id, archived=True)
             if result is None and saved is not None:
                 TTX._publish_lifecycle("after_update", saved.model_response())
             # 2. Child edits refresh only direct caches, never root ancestors.
@@ -712,7 +727,7 @@ class TTX(ActorModel, auto_register=False):
             supplied = dict(supplied)
         else:
             raise ValueError("Update data must be a model or dictionary")
-        current = cls.get(id, archived=True)
+        current = cls.get(id) or cls.get(id, archived=True)
         if current is None:
             return None
         # 1. Canonicalize aliases; identity input never changes the target row.
@@ -734,13 +749,13 @@ class TTX(ActorModel, auto_register=False):
         """Delete only an exact-kind row; native deletion returns None."""
         if cls is TTX:
             # 0. Retain one old link for direct cache repair after deletion.
-            current = TTX.get(id, archived=True)
+            current = TTX.get(id) or TTX.get(id, archived=True)
             result = super(TTX, TTX).delete(id)
             if current is not None and current.kind != "Thread":
                 _refresh_latest(current.target)
             return result
         # 0. This read-before-delete is a type check, not an atomic predicate.
-        record = TTX.get(id, archived=True)
+        record = TTX.get(id) or TTX.get(id, archived=True)
         if record is None or record.kind != cls.__name__:
             return None
         return TTX.delete(id)
@@ -756,7 +771,7 @@ class TTX(ActorModel, auto_register=False):
         # 0. Validate both snapshots before any write; no type promotion occurs.
         record = self.ttx()
         record.value
-        current = TTX.get(self.id, archived=True)
+        current = TTX.get(self.id) or TTX.get(self.id, archived=True)
         if current is None:
             raise ValueError("Canonical TTX no longer exists")
         if current.kind != type(self).__name__:
@@ -803,6 +818,8 @@ class TTX(ActorModel, auto_register=False):
 
 
 # Changelog
+# - 2026-12-04: Select one archive state per read; keep exact-ID mutation
+#   lookups and DM reopen available through separate archived lookups.
 # - 2026-11-11: Accept any TTX parent/entry in ATTACH without input mutation;
 #   retain Thread-only inbox state and non-Thread latest-preview membership.
 #   Add same-signature native send with detached canonical instance sources;

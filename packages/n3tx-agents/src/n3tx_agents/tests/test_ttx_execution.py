@@ -185,7 +185,8 @@ async def test_matrix_continuation_uses_one_ttx_and_causal_tools(execution):
     tools = [tx for tx in env.seen if tx.name == "echo"]
     assert tools and all(tx.source == f"ttx/{env.owner.id}" for tx in tools)
     assert all(tx.meta["user"] == USER for tx in tools)
-    records = TTX.list(archived=True)
+    records = TTX.list()
+    assert TTX.list(archived=True) == []
     roots = [row.id for row in records if row.meta.get("agent_history") is True]
     assert roots == [env.owner.id]
     assert any(row.meta.get("codec") == HISTORY_CODEC for row in records)
@@ -251,7 +252,8 @@ async def test_admission_denies_before_provider_history_or_tools(
     denied = await env.root.request(_command(env), timeout=0.25)
     assert denied.is_error and denied.data["code"] == 403
     assert touched == []
-    assert len(TTX.list(archived=True)) == 1
+    assert len(TTX.list()) == 1
+    assert TTX.list(archived=True) == []
 
 
 @pytest.mark.asyncio
@@ -302,6 +304,7 @@ async def test_append_failure_stops_flush_and_guarded_failure_resets_context(
 
 
 # Changelog (Python has no native block-comment syntax).
+# - 2026-12-04: Assert active journal contents and an empty archive separately.
 # - 2026-11-11: Protect opt-in Matrix execution, scope admission, causal tools,
 #   single-journal continuation and stop-after-failure checkpoint/context rules.
 #   Prove AGENTIC scope denial precedes overridable agentic dispatch.

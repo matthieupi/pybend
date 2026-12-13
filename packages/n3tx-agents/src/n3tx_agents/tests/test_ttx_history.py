@@ -69,7 +69,8 @@ def _rows():
     """Snapshot every canonical row, including archived evidence."""
     return [
         row.model_dump(mode="json")
-        for row in TTX.list(archived=True, order_asc="id")
+        for archived in (False, True)
+        for row in TTX.list(archived=archived, order_asc="id")
     ]
 
 
@@ -110,23 +111,23 @@ def test_history_round_trip_selects_complete_messages_in_id_order(history_db):
     owner.ATTACH(_entry({"audit": "different codec"}, codec="other/v1"))
     other.ATTACH(_entry(payloads[-1]))
     before = _rows()
-    # 1. Insertion order wins over reversed TX timestamps and codec noise.
+    # 1. Replay follows insertion order and excludes archives and codec noise.
     history = Agent.chat_history(owner)
     assert ModelMessagesTypeAdapter.dump_python(
         history, mode="json",
-    ) == payloads
+    ) == payloads[1:]
     assert _rows() == before
     # 2. Decoded edits cannot rewrite SDK inputs or persisted replay evidence.
-    history[1].parts[1].args["ids"].append(99)
-    history[1].metadata["trace"]["items"].append("decoded-only")
-    history[2].parts[0].content["rows"][0]["value"] = "decoded-only"
+    history[0].parts[1].args["ids"].append(99)
+    history[0].metadata["trace"]["items"].append("decoded-only")
+    history[1].parts[0].content["rows"][0]["value"] = "decoded-only"
     assert ModelMessagesTypeAdapter.dump_python(
         messages, mode="json",
     ) == payloads
     assert _rows() == before
     assert ModelMessagesTypeAdapter.dump_python(
         Agent.chat_history(owner), mode="json",
-    ) == payloads
+    ) == payloads[1:]
 
 
 def test_history_policy_reloads_owner_and_excludes_user_dms(history_db):
@@ -179,6 +180,8 @@ def test_malformed_codec_payload_raises_without_repair(history_db):
 
 
 # Changelog (Python has no native block-comment syntax).
+# - 2026-12-04: Exclude archived SDK entries from replay while checking both
+#   stored archive states for unintended changes.
 # - 2026-11-11: Cover TTX SDK replay fidelity, insertion-order selection,
 #   saved/archive owner checks and corrupt evidence without provider execution.
 # - 2026-11-12: Use canonical codec policy, retain archived SDK evidence and

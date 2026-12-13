@@ -63,19 +63,18 @@ class ThreadedMixin:
             source=author, target=owner, desc=desc,
             timestamp=timestamp, **fields,
         )
-        # 1. Find the receiver-owned full view, including archived roots.
-        roots = Thread.list(
-            where={
-                "source": author, "target": owner, "user_owner": self.id,
-            },
-            archived=True, limit=1,
+        # 1. Prefer the active receiver root before checking the archive.
+        where = {"source": author, "target": owner, "user_owner": self.id}
+        roots = Thread.list(where=where, limit=1)["data"] or Thread.list(
+            where=where, archived=True, limit=1,
         )["data"]
         root = roots[0] if roots else Thread.create(Thread(
             source=author, target=owner, user_owner=self.id,
         ))
         # 2. ATTACH reopens the root and marks inbound content unread, no send.
         root.ATTACH(message)
-        return TTX.get(root.id, archived=True).model_response()
+        saved = TTX.get(root.id) or TTX.get(root.id, archived=True)
+        return saved.model_response()
 
     @expose_route("/threads", methods=["POST"])
     def THREADS(self, user: dict | None = None) -> list[dict[str, object]]:
@@ -96,6 +95,7 @@ class ThreadedMixin:
 
 
 # Changelog (Python has no block-comment syntax).
+# - 2026-12-04: Check archived receiver roots only after an active miss.
 # - 2026-11-10: Implement receiver-only local messages and owner-scoped roots;
 #   preserve wire UUID/time and delegate cache/unread state to internal ATTACH.
 # - 2026-11-10: Parameterize dict returns for native object schema discovery.

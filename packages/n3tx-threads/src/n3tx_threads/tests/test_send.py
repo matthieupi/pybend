@@ -140,7 +140,8 @@ async def test_causal_delivery_detaches_concurrent_contexts(send_context):
     assert [s.model_dump(mode="json") for s in senders] == rows
     assert [TTX.get(s.id).model_dump(mode="json") for s in senders] == rows
     assert all(s.parent is p for s, p in zip(senders, parents))
-    assert len(TTX.list(archived=True)) == 2
+    assert len(TTX.list()) == 2
+    assert TTX.list(archived=True) == []
 
 
 @pytest.mark.asyncio
@@ -240,6 +241,7 @@ async def test_invalid_context_fails_before_routing(send_context):
 
 
 # Changelog (Python has no native block-comment syntax).
+# - 2026-12-04: Check active and archived rows separately after causal sends.
 # - 2026-11-11: Protect canonical saved-context sources at native Matrix inbox
 #   and destination, detached concurrent sends, native chains and class replies.
 #   Reject noncanonical instance trees before send hooks; keep custom addresses
