@@ -11,11 +11,15 @@ import json
 import logging
 from inspect import signature
 from typing import Any, Dict, ForwardRef, List, get_args, get_origin
-from typing import get_type_hints
+from types import UnionType
+from typing import Annotated, Union, get_type_hints
+from typing_extensions import Self
 
 from fastapi import APIRouter, Body, HTTPException, Path, Query, Request
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, ValidationError
+from pydantic import (
+    BaseModel, InstanceOf, PlainSerializer, TypeAdapter, ValidationError,
+)
 
 from n3tx_core import config
 from n3tx_core.models.storable_mixin import StorableMixin
@@ -353,6 +357,13 @@ def _resolve_custom_return_type(attr, model_class):
     except (NameError, TypeError):
         type_hints = {}
     return_type = type_hints.get('return', annotations.get('return', None))
+    if return_type == (Self | None):
+        # A proposal is already a typed instance, not a complete CREATE body.
+        return Annotated[InstanceOf[model_class], PlainSerializer(
+            lambda record: record.model_dump(
+                mode="json", include=record.model_fields_set, exclude_none=True,
+            ), return_type=dict,
+        )] | None
     # 1. Preserve fallback handling of unresolved model self-references.
     if isinstance(return_type, (str, ForwardRef)):
         type_str = (
@@ -423,21 +434,14 @@ def make_custom_post(attr, model_class, route_path):
         except AccessDenied as e:
             raise HTTPException(status_code=403, detail=str(e))
 
-    async def post_with_id(
-        request: Request,
-        id: int = Path(..., description=f"{model_class.__name__} ID"),
-        data: Dict[str, Any] = Body(default={}),
-    ):
-        """Authorize an instance action and adapt its inputs and result."""
-        # 0. Load and authorize the action target before materializing inputs.
-        instance = model_class.get(id)
-        if not instance:
-            raise HTTPException(status_code=404, detail="Not found")
-        _check_access(request, model_class, attr.__name__, resource=instance)
-        # 1. Materialize declared inputs and inject trusted caller identity.
+    async def _parse_args(request, data):
+        """Materialize supplied arguments and leave defaults to Python."""
+        # 0. Parse declared inputs only after authorization.
         parsed_args = {}
         for name, param in sig.parameters.items():
             if name in ('self', 'cls', 'user'):
+                continue
+            if name not in data and param.default is not param.empty:
                 continue
             param_type = type_hints.get(name, str)
             raw = data.get(name)
@@ -459,6 +463,10 @@ def make_custom_post(attr, model_class, route_path):
                         else param_type(**raw) if isinstance(raw, dict)
                         else param_type.parse_obj(raw)
                     )
+                elif get_origin(param_type) in (UnionType, Union, list):
+                    parsed_args[name] = TypeAdapter(param_type).validate_python(
+                        raw, strict=True,
+                    )
                 else:
                     parsed_args[name] = param_type(raw)
             except Exception as e:
@@ -469,12 +477,26 @@ def make_custom_post(attr, model_class, route_path):
                 raise HTTPException(
                     status_code=422, detail=f"Invalid field '{name}': {e}",
                 )
-
+        # 1. Caller identity comes exclusively from the request context.
         if 'user' in sig.parameters:
             user = _resolve_user(type_hints.get('user'), request)
             if user is not None:
                 parsed_args['user'] = user
-        # 2. Invoke the action and adapt async generators to SSE responses.
+        return parsed_args
+
+    async def post_with_id(
+        request: Request,
+        id: int = Path(..., description=f"{model_class.__name__} ID"),
+        data: Dict[str, Any] = Body(default={}),
+    ):
+        """Authorize an instance action and adapt its inputs and result."""
+        # 0. Load and authorize the action target before materializing inputs.
+        instance = model_class.get(id)
+        if not instance:
+            raise HTTPException(status_code=404, detail="Not found")
+        _check_access(request, model_class, attr.__name__, resource=instance)
+        parsed_args = await _parse_args(request, data)
+        # 1. Invoke the action and adapt async generators to SSE responses.
         try:
             if attr.__name__ in getattr(model_class, '__thread_roots__', ()):
                 from n3tx_agents.threaded_mixin import invoke_threaded
@@ -518,47 +540,8 @@ def make_custom_post(attr, model_class, route_path):
         """Authorize a class/static action and adapt its inputs and result."""
         # 0. Authorize the action without an instance resource.
         _check_access(request, model_class, attr.__name__)
-        # 1. Materialize declared inputs and inject trusted caller identity.
-        parsed_args = {}
-        for name, param in sig.parameters.items():
-            if name in ('self', 'cls', 'user'):
-                continue
-            param_type = type_hints.get(name, str)
-            raw = data.get(name)
-            if raw is None:
-                raise HTTPException(
-                    status_code=400, detail=f"Missing field: {name}",
-                )
-            try:
-                raw = await materialize_arg(
-                    raw, param_type, user=_get_user(request),
-                    context={'route': route_path, 'param': name},
-                )
-                if (
-                    isinstance(param_type, type)
-                    and issubclass(param_type, BaseModel)
-                ):
-                    parsed_args[name] = (
-                        raw if isinstance(raw, param_type)
-                        else param_type(**raw) if isinstance(raw, dict)
-                        else param_type.parse_obj(raw)
-                    )
-                else:
-                    parsed_args[name] = param_type(raw)
-            except Exception as e:
-                if isinstance(e, MethodError):
-                    raise HTTPException(
-                        status_code=e.status_code, detail=e.message,
-                    )
-                raise HTTPException(
-                    status_code=422, detail=f"Invalid field '{name}': {e}",
-                )
-
-        if 'user' in sig.parameters:
-            user = _resolve_user(type_hints.get('user'), request)
-            if user is not None:
-                parsed_args['user'] = user
-        # 2. Invoke the action and adapt async generators to SSE responses.
+        parsed_args = await _parse_args(request, data)
+        # 1. Invoke the action and adapt async generators to SSE responses.
         try:
             if is_class_method:
                 result = attr(model_class, **parsed_args)
@@ -717,6 +700,7 @@ __all__ = ["router", "register_routes", "register_route"]
 
 
 # Changelog
+# - 2026-12-12: Honor omitted action defaults and validate unions/typed lists.
 # - 2026-11-10: Import native collection where/ordering and HTTP 422 mapping;
 #   retain current custom-action caller injection and threaded dispatch.
 # - 2026-10-31: Bridge opt-in instance actions after native HTTP authorization.

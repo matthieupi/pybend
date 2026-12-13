@@ -78,8 +78,14 @@ repaired. See [history](ttx-history.md) for persistence and continuation.
 
 ## Generate
 
-`await Model.GENERATE(data, instructions=None, tools=None, user=None)` extracts
-and saves one record. With direct HTTP, POST to `/<table>/generate` or
+`await Model.GENERATE(data, instructions=None, tools=None, user=None, scope=None)`
+returns `Self | None`: the extracted model or `None`. Direct HTTP serializes
+the supplied non-null fields, not model defaults or computed properties.
+`generation_prompt(instructions)` combines the model context, native
+extraction instructions and optional additional instructions.
+Optional `scope` binds the canonical
+source reference to history; it does not authorize source access.
+With direct HTTP, POST to `/<table>/generate` or
 `/<ClassName>/generate`. For Matrix, send `GENERATE` to the class with the
 same fields in `tx.data`. Both inject `user` from trusted caller metadata.
 
@@ -93,26 +99,25 @@ addresses from `Model.tools()` to opt in. Omit unused options rather than
 sending null. Actor HTTP's [argument parser](../../n3tx-actors/docs/network-adapters.md#networkapi)
 can reject the `data` union before dispatch; use direct HTTP or native TX.
 
-Require authentication, AGENTIC and CREATE permission.
+Authentication and AGENTIC admission are required. `GENERATE` does not issue
+CREATE. The caller decides whether to persist the result in a separate action.
 
 ```text
-GENERATE(data, instructions, tools) + trusted caller
+GENERATE(data, instructions, tools, scope=scope) + trusted caller
   ├─ tools omitted or [] -> disable tools
   └─ tools supplied -> reject any address outside Model.tools()
 
-JSON-encode data -> agentic(task, result_type=Model | None)
-                      ├─ None  -> 422, no CREATE
-                      └─ Model -> explicitly set fields except id
-                                    ↓
-                                  Matrix CREATE as caller -> response or error
+JSON-encode data -> agentic(task, result_type=Model | None, scope=scope)
+                      ├─ None  -> HTTP null or empty Matrix reply {}
+                      └─ Model -> HTTP or Matrix object
 ```
 
-Check [raw write protections](../../n3tx-actors/docs/actor-model.md#caller-arguments-and-protected-fields)
-before enabling this action. Inference can succeed even if persistence fails.
+TTX history is still recorded. Custom `run` implementations and selected tools
+can have their own side effects.
 
 Direct HTTP returns 403 for missing callers, 400 for unapproved tools or
-missing/null inputs, and 422 for invalid unions, typed lists or insufficient
-evidence. A native `Matrix.request` can raise `MethodError` during async
+missing/null inputs, and 422 for invalid unions or typed lists.
+A native `Matrix.request` can raise `MethodError` during async
 dispatch; handle exceptions as well as error replies.
 
 ## Streaming

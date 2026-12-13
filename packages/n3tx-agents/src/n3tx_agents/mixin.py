@@ -4,7 +4,8 @@ API: ctx/tools/run_config resolve trusted policy; agentic/agentic_stream route
 through Matrix AGENTIC; run/run_stream are guarded execution seams requiring a
 saved TTX. AGENTIC requires an explicit callee AccessRule and metadata caller.
 
-Boundary: client commands never select providers, prompts, tools or retries.
+GENERATE returns the typed agent answer without issuing CREATE.
+Boundary: AGENTIC commands never select providers, prompts, tools or retries.
 Trusted CallConfig crosses Matrix in task-local Python state. History policy
 is separate from fresh application business guards. No HTTP agent execution
 route or universal stock-agent grant is installed."""
@@ -13,14 +14,17 @@ import json
 import logging
 
 from pydantic_core import to_jsonable_python
+from typing_extensions import Self
 
 from n3tx_core import config
 from n3tx_core.authorize import (
-    AccessContext, AccessDenied, AccessRule, DefaultResolver,
+    AUTHENTICATED, AccessContext, AccessDenied, AccessRule, DefaultResolver,
 )
 from n3tx_core.models.proto_schema import run_pipeline
 from n3tx_core.models.ref import Ref
+from n3tx_core.utils.decorators import expose_route
 from n3tx_core.utils.descriptors import fullmethod
+from n3tx_core.utils.erroring import MethodError
 from n3tx_core.utils.introspection import get_fk_list_fields
 from n3tx_actors.tx import TX
 from n3tx_threads import TTX
@@ -160,6 +164,47 @@ class AgentMixin:
         call = target.run_config(task, **kwargs)
         return await Agent.invoke(target, call, ttx=owner)
 
+    @classmethod
+    def generation_prompt(cls, instructions: str = None) -> str:
+        """Share the native extraction prompt with bounded application calls."""
+        return (
+            f"{cls.ctx()}\n\n"
+            f"Extract one {cls.__name__} from the supplied data.\n"
+            "If tools can provide external missing information (search the "
+            "web, adjacent records, etc) use them appropriately\n"
+            "Never invent information. Return null if insufficient.\n"
+            f"{instructions or ''}"
+        )
+
+    @classmethod
+    @expose_route("/generate", methods=["POST"], access=AUTHENTICATED)
+    async def GENERATE(
+        cls, data: str | dict[str, object], instructions: str = None,
+        tools: list[str] = None, user: dict = None, scope: str = None,
+    ) -> Self | None:
+        """Return the extracted model or None; the caller decides to save."""
+        if not user or not user.get("user_id"):
+            raise MethodError("GENERATE requires a caller", 403)
+        if not isinstance(data, (str, dict)):
+            raise MethodError("Expected text or a JSON object", 400)
+        if tools is None:
+            tools = []
+        allowed = cls.tools() if tools else ()
+        if not isinstance(tools, list) or any(
+            tool not in allowed for tool in tools
+        ):
+            raise MethodError(
+                "Requested tool is not enabled for this model", 400,
+            )
+        # 1. Ask for a typed record, allowing insufficient evidence.
+        result = await cls.agentic(
+            json.dumps(data, ensure_ascii=False),
+            prompt=cls.generation_prompt(instructions),
+            tools=tools, user=user, result_type=cls | None,
+            scope=scope,
+        )
+        return result["answer"]
+
     @fullmethod
     async def AGENTIC(target, data: dict, tx: TX):
         """Adapt bounded native commands to the callee's guarded run seam."""
@@ -297,6 +342,11 @@ class AgentMixin:
 
 
 # Changelog (Python has no block-comment syntax).
+# - 2026-12-12: Forward optional GENERATE scope to native history.
+# - 2026-12-12: Return the GENERATE answer without issuing CREATE.
+# - 2026-12-12: Resolve allowed tools once per GENERATE request.
+# - 2026-12-12: Flatten GENERATE inputs and update its extraction prompt.
+# - 2026-12-11: Add GENERATE over native AGENTIC and CREATE.
 # - 2026-11-11: Route all policy calls through native Matrix AGENTIC and guarded
 #   run overrides; require TTX state and retain trusted bounded configuration.
 # - 2026-11-11: Carry explicit TTX owners through guarded native execution;

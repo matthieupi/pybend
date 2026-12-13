@@ -3,6 +3,7 @@ import copy
 import inspect
 import json
 import logging
+from typing_extensions import Self
 
 from pydantic import BaseModel as PydanticBaseModel, ConfigDict, GetJsonSchemaHandler, BaseModel, Field
 from typing import Any, ClassVar, Dict, Type, get_type_hints, get_origin, get_args, Union
@@ -180,6 +181,8 @@ class ProtoModel(PydanticBaseModel):
 
             # Return type schema
             rtype = type_hints.get('return', None)
+            if rtype == (Self | None):
+                rtype = cls | None
             return_type_schema = pydantic_schema_for_type(rtype) if rtype else {}
             record_model_type(cls, rtype)
             method_entry = {

@@ -1,15 +1,15 @@
 # Agents: model policy, stored configuration, and execution
 
 Call `target.agentic(...)` to answer a task. Call `Model.GENERATE(...)`
-when the intended result is a **new stored row**. Both use Matrix, Pydantic AI
-and TTX history.
+to extract a typed model or `None`. The caller decides whether to save it.
+Both use Matrix, Pydantic AI and TTX history.
 
 ## Choose the capability
 
 | Need | Mechanism | Reference |
 |---|---|---|
 | Reason about a model or record | `__agent__` / AgentMixin | [Policy and signatures](../packages/n3tx-agents/docs/mixin.md) |
-| Extract and create a record | Authenticated `GENERATE` | [Generate](../packages/n3tx-agents/docs/mixin.md#generate) |
+| Extract a model | Authenticated `GENERATE` | [Generate](../packages/n3tx-agents/docs/mixin.md#generate) |
 | Store agent configuration | `AgentActor`, `AgentTool` | [Stored agents](../packages/n3tx-agents/docs/agent-actor.md) |
 | Expose a tool | ActorModel `@expose_route` | [Discovery and execution](../packages/n3tx-agents/docs/tool-discovery.md) |
 | Continue an agent conversation | Canonical `ttx_ref` | [History and invocation](../packages/n3tx-agents/docs/ttx-history.md) |
@@ -19,9 +19,7 @@ and TTX history.
 ```text
 agentic(task)  -> guarded agent turn -> answer + usage + ttx_ref
                                                          └─ resume history
-GENERATE(data) -> guarded agent turn -> extracted model?
-                                         ├─ no  -> insufficient evidence
-                                         └─ yes -> Matrix CREATE -> row or error
+GENERATE(data) -> guarded agent turn -> extracted model or None
 ```
 
 After [package setup](../packages/n3tx-agents/README.md), declare an explicit

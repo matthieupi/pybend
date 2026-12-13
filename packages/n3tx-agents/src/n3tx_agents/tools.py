@@ -104,7 +104,9 @@ def discover_tools(
         # Reasoning engines are not ordinary schema tools.
         agent_methods = set()
         if getattr(cls, '__agent__', False):
-            agent_methods = {'agentic', 'agentic_stream', 'run', 'run_stream'}
+            agent_methods = {
+                'agentic', 'agentic_stream', 'run', 'run_stream', 'GENERATE',
+            }
 
         # Custom method tools from @expose_route
         specs.extend(_method_tool_specs(
@@ -429,6 +431,7 @@ def make_tool(spec: ToolSpec):
 
 
 # Changelog (Python has no block-comment syntax):
+# - 2026-12-12: Exclude GENERATE from automatic agent tool discovery.
 # - 2026-11-11: Require the active canonical TTX for every native tool source.
 # - 2026-11-11: Preserve explicit TTX causal sources through native Matrix tool
 #   requests and streams without changing legacy callers or tool selection.
