@@ -14,6 +14,7 @@ the model accepts extras for response metadata.
 | Declaration | Effect |
 |---|---|
 | `__storable__ = True` | Inject StorableMixin if absent |
+| `__documentable__ = True` | Link saved local records with `DOCUMENT` |
 | `__tablename__` | Storage table and collection route |
 | `__access__` | Action policy; exact action -> wildcard -> AUTHENTICATED |
 | `__owner_field__` | OWNER attribute, default `user_owner` |
@@ -25,6 +26,22 @@ the model accepts extras for response metadata.
 Use separate controls for schema visibility, dump exclusion and
 [write authorization](AUTHORIZATION.md#architecture). For example, `BaseUser`
 both hides `password_hash` and excludes it from dumps.
+
+## Documenting a saved record
+
+On an opted-in storable model, `host.DOCUMENT(doc, user=caller)` accepts
+a saved model or its canonical local Ref. It reloads both records, checks
+the host's explicit `DOCUMENT` rule (otherwise `update`) and the other
+record's `read` rule. It persists the link once and returns the Ref.
+The source does not have to be documentable. No network request, file
+upload, agent invocation or HTTP route is involved.
+
+Default storage is a private `documents: list[Ref]` on the host. Review
+the column addition before enabling it on an existing table. Native CRUD
+does not accept arbitrary links. The list is omitted from dumps; trusted
+Python readers must reauthorize each source before disclosing it. A host
+with its own relationship storage can implement `_store_document` instead.
+Cooperating calls are serialized in one process, not across workers.
 
 ## Schema Pipeline (proto_schema)
 

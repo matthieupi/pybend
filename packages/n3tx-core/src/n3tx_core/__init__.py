@@ -2,6 +2,7 @@ import logging
 logging.getLogger('n3tx').addHandler(logging.NullHandler())
 
 from .models.proto_model import ProtoModel
+from .models.documentable_mixin import DocumentableMixin
 from .models.storable_mixin import StorableMixin
 from .models.base_user import BaseUser
 from .models.relationships import ManyToMany, Relationship

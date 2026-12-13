@@ -100,6 +100,8 @@ class StorableMixin:
         """Persist a model instance using its storage representation."""
         # 0. Extract fields and unwrap typed references for storage.
         data_dict = data._storage_dict(exclude_unset=True)
+        if getattr(cls, "__documentable__", False) and data_dict.get("documents"):
+            raise ValueError("Use DOCUMENT after creating the record")
         for k, v in data_dict.items():
             if isinstance(v, Ref):
                 data_dict[k] = v.model_dump()
@@ -210,6 +212,8 @@ class StorableMixin:
         # The model remains the only validation contract; no update-only model
         # or duplicate schema is created.
         patch = cls._canonical_update_patch(data_dict)
+        if getattr(cls, "__documentable__", False) and "documents" in patch:
+            raise ValueError("Use DOCUMENT to link records")
         patch.pop(cls.__pk__, None)
         if not patch:
             logger.debug("Skipping empty %s update ID=%s", cls.__name__, id)
