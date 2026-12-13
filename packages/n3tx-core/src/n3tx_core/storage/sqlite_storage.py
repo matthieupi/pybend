@@ -429,6 +429,18 @@ class SQLiteStorage(AbstractStorage):
 
     def create(self, model_class: Type[Any], data: Dict[str, Any]) -> Any:
         """Normalize and commit one native row, then construct its model."""
+        with self._connection() as conn:
+            identity = self.insert(conn, model_class, data)
+            conn.commit()
+            data['id'] = identity
+        logger.info("Record created with ID: %s", data['id'])
+        return model_class(**data)
+
+    def insert(
+        self, conn: sqlite3.Connection, model_class: Type[Any],
+        data: Dict[str, Any],
+    ) -> int:
+        """Insert a native row without committing the caller's transaction."""
         # 0. Normalize references and select the native stored field set.
         logger.info("Creating new %s record", model_class.__name__)
         table_name = _validate_identifier(model_class.__tablename__)
@@ -464,14 +476,7 @@ class SQLiteStorage(AbstractStorage):
         insert_sql = (
             f"INSERT INTO {table_name} ({columns}) VALUES ({placeholders})"
         )
-        # 2. Commit before assigning the generated ID and constructing a model.
-        with self._connection() as conn:
-            cursor = conn.cursor()
-            cursor.execute(insert_sql, values)
-            conn.commit()
-            data['id'] = cursor.lastrowid
-        logger.info("Record created with ID: %s", data['id'])
-        return model_class(**data)
+        return conn.execute(insert_sql, values).lastrowid
 
     # ----------------------------------------------
     # LIST
@@ -882,3 +887,4 @@ class SQLiteStorage(AbstractStorage):
 # - 2026-11-10: Restore native ordering and pagination guards from 123d825.
 # - 2026-11-12: Add opt-in non-migrating model registration; preserve native
 #   defaults and integer Boolean round trips for marked physical columns.
+# - 2026-12-12: Share native inserts with caller-owned SQLite transactions.
