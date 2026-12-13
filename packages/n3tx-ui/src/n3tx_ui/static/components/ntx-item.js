@@ -17,6 +17,7 @@ import {NTT} from '../core/NTT.js';
 import {Formidable} from '../generators/form.js';
 import {permissions} from '../utils/Permissions.js';
 import {getWidgetForField} from '../widgets/index.js';
+import {ReferenceWidget} from '../widgets/ReferenceWidget.js';
 import TX from '../core/TX.js';
 import Logging from '../utils/Logging.js';
 import './ntx-method.js';
@@ -471,8 +472,10 @@ export class NTTItem extends NTTElement {
       const el = root.querySelector(`[data-value="${key}"]`);
       if (el) {
         const def = props[key];
-        if (def?.type === '$ref' || def?.$ref) {
-          return false;  // $ref contains child component — full re-render
+        const {widget} = getWidgetForField(def);
+        if (def?.type === '$ref' || def?.$ref ||
+            widget instanceof ReferenceWidget) {
+          return false; // Rebuild live reference markup instead of flattening it.
         }
         const formatted = Formidable.formatDisplayValue(props[key], key, next[key]);
         if (props[key]?.enum) el.innerHTML = formatted;
@@ -837,3 +840,6 @@ export class NTTItem extends NTTElement {
 }
 
 customElements.define('ntx-item', NTTItem);
+
+/* Changelog
+ * - 2026-12-02: Preserve reference widgets on native display updates. */
