@@ -251,9 +251,15 @@ class ActorModel(Actor, ProtoModel):
                     await target.send(tx.exception(e))
                     return
 
-                # If result is a coroutine, await it first
+                # 2. Preserve declared action errors without exposing arbitrary
+                # exceptions from the coroutine to the caller.
                 if asyncio.iscoroutine(result):
-                    result = await result
+                    try:
+                        result = await result
+                    except MethodError as error:
+                        if not tx.is_error:
+                            await target.send(tx.exception(error))
+                        return
 
                 if tx.name == 'ERROR':
                     # ERROR handlers are catch blocks. Run them for side
@@ -502,6 +508,7 @@ class ActorModel(Actor, ProtoModel):
 
 
 # Changelog
+# - 2026-12-13: Preserve MethodError status from awaited model actions.
 # - 2026-11-10: Import native LIST predicates, ordering and TX 422 mapping;
 #   preserve metadata-only exposed-action caller injection unchanged.
 # - 2026-11-09: Inject exposed actions' named user from trusted TX metadata;

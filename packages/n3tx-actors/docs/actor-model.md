@@ -30,6 +30,7 @@ and `user` for dispatch and caller injection.
 
 Results: TX passes through; dict/list pass as reply data; BaseModel uses
 `model_dump()`; JSON strings are decoded when possible; other values pass through.
+Awaited actions raising `MethodError` return the declared error status via TX.
 Async generators emit TX chunks then transport end; iteration failure emits an
 error. Return an explicit `model_response()` dict when enriched identity is needed.
 
@@ -97,3 +98,7 @@ Source and regression cases:
 [actor_model.py](../src/n3tx_actors/models/actor_model.py),
 [authorization](../src/n3tx_actors/tests/test_actormodel_auth.py),
 [lifecycle](../src/n3tx_actors/tests/unit/test_actor_model_lifecycle.py).
+
+## Changelog
+
+- 2026-12-13: Document status propagation for awaited action errors.

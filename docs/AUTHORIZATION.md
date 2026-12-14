@@ -129,6 +129,19 @@ rows. The resulting condition applies before counting and paging.
 
 Compare both `data` and `meta.total` for anonymous and other-user requests.
 
+### Scoped records
+
+`ScopedMixin` checks the saved parent on each request. An uploader, administrator
+or other caller needs the parent's permission; the child grants no exception.
+The parent receives its own action and record, never the child's update patch.
+Parent rules that require a patch must deny an absent patch.
+
+Global collections return no rows. `POST /files/for_scope` authorizes one
+parent's `read` rule **before** selecting or counting that scope's files.
+This avoids translating arbitrary parent rules into child SQL. A parent with
+public read access also makes its attachments readable. See the
+[file guide](../packages/n3tx-files/docs/file.md) for write and byte rules.
+
 ### Schema Exposure
 
 Hiding a field in a form or schema leaves response and write checks separate.
@@ -157,3 +170,7 @@ boundary: [remote adapters](../packages/n3tx-actors/docs/network-adapters.md#rem
 
 [Rule API](../packages/n3tx-core/docs/authorization.md) ·
 [Actions](API_CUSTOM_ENDPOINTS.md) · [Operations](OPERATIONS.md)
+
+## Changelog
+
+- 2026-12-13: Explain live parent checks and single-scope listing.

@@ -108,8 +108,12 @@ an empty result: [SQL pushdown](AUTHORIZATION.md#sql-pushdown).
 
 | Route | Format |
 |---|---|
-| `POST /files/upload` | Multipart `upload`; returns File metadata |
-| `GET /files/{id}/download`, `/File/{id}/download` | Binary bytes |
+| `POST /files/upload` | Multipart `upload` and `scope`; parent update |
+| `POST /files/for_scope` | JSON `scope`, optional `limit`, `offset`; parent read |
+| `GET /files/{id}/download`, `/File/{id}/download` | Parent-authorized bytes |
+
+`scope` is the saved parent's canonical `$id`. No global listing or generic
+creation is permitted. Server filesystem paths are not an HTTP capability.
 
 [File guide](../packages/n3tx-files/docs/file.md): ranges, materialization,
 authorization and byte lifecycle.
@@ -123,3 +127,7 @@ the backend wildcard in place. [Set origins directly](../packages/n3tx-core/docs
 
 Set request limits at ingress or in the app. Check existing clients against
 the deployed routes and schemas before [release](OPERATIONS.md#release-verification).
+
+## Changelog
+
+- 2026-12-13: Specify the scoped File upload, list and download contracts.

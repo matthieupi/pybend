@@ -62,10 +62,12 @@ Use file-based SQLite databases for migration/storage tests, not `:memory:`.
 For `n3tx-files` features:
 
 - `File` schema and CRUD routes are available when registered.
-- `POST /files/upload` returns a `File` metadata response.
+- Upload with a saved parent `scope` requires authentication and parent UPDATE.
+- `POST /files/for_scope` checks parent READ before page counts and selection.
+- Global lists are empty. Generic creation and reparenting are not allowed.
 - `GET /files/{id}/download` and `GET /File/{id}/download` stream bytes.
 - Range requests return `206` with `Content-Range`.
-- File URL parameters apply read checks; test dict/instance materialization separately.
+- Revoke parent READ and check URL, dict and instance materialization.
 - Bytes are written through `FileStore`, not SQLite/static assets.
 
 ## Streaming checks
@@ -87,3 +89,7 @@ For `n3tx-files` features:
 Read relevant docs/skills first, then current implementation/tests before meaningful
 changes. Also inspect source when docs are incomplete or contradicted. Docs first
 is not docs only; update or propose documentation corrections when gaps are found.
+
+## Changelog
+
+- 2026-12-13: Check File access through parent policy changes.

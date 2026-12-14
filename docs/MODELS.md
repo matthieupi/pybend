@@ -216,12 +216,30 @@ to avoid [granting admin on registration](AUTHORIZATION.md#authentication-jwt).
 `n3tx_actors.models.actor_model.ActorModel` combines Actor and ProtoModel, adapts
 CRUD TX messages and publishes lifecycle events. [Actor contract](ACTORS.md).
 
+## ScopedMixin
+
+Compose `ScopedMixin` before `ProtoModel` or `ActorModel` to require a saved
+parent `scope: Ref`. Register both models. No parent mixin, inverse field or
+copied grant is required. Scope targets must be local, unambiguous, storable
+and not themselves `ScopedMixin` records.
+
+The default member rules delegate `read` to parent `read` and `update` and
+`delete` to parent `update`. Generic creation and global lists are closed.
+Use `for_scope(scope, user=caller, limit=50, offset=0)` for one authorized page.
+[Policy](AUTHORIZATION.md#scoped-records) ·
+[SQLite compatibility](../packages/n3tx-core/docs/storage.md#migrations)
+
 ## Optional File Resource (`n3tx-files`)
 
-`File(ActorModel)` owns metadata; FileStore owns bytes. [File routes, materialization
-and lifecycle](../packages/n3tx-files/docs/file.md).
+`File(ScopedMixin, ActorModel)` owns metadata; FileStore owns bytes. Supply
+the parent's canonical URL with the multipart upload.
+[File routes, materialization and lifecycle](../packages/n3tx-files/docs/file.md)
 
 ## File Layout
 
 Core models: `packages/n3tx-core/src/n3tx_core/models/`. ActorModel, ViewableMixin
 and AgentMixin live in actors, UI and agents respectively.
+
+## Changelog
+
+- 2026-12-13: Document scoped models and File composition.

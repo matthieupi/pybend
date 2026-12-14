@@ -19,6 +19,7 @@ from pydantic import BaseModel
 
 from n3tx_core.utils.introspection import _is_self_ref
 from n3tx_core.models.ref import Ref
+from n3tx_core.models.scoped_mixin import ScopedMixin
 
 logger = logging.getLogger('n3tx.storage')
 
@@ -165,8 +166,14 @@ class SQLiteMigration:
     def _create_relationship_indexes(
         self, cursor: sqlite3.Cursor, model_class: Type[Any],
     ):
-        """Create indexes for generated relationship link models."""
-        # 0. Resolve the generated link model's declared endpoints.
+        """Index scoped records and generated relationship endpoints."""
+        # 0. A scoped collection always selects one parent before paging.
+        table_name = model_class.__tablename__
+        if issubclass(model_class, ScopedMixin):
+            cursor.execute(
+                f'CREATE INDEX IF NOT EXISTS idx_{table_name}_scope '
+                f'ON {table_name} (scope)'
+            )
         relationship = getattr(model_class, '__relationship__', None)
         if (
             not relationship
@@ -174,7 +181,6 @@ class SQLiteMigration:
         ):
             return
 
-        table_name = model_class.__tablename__
         owner_fk = relationship.owner_fk
         target_fk = relationship.target_fk
         if not owner_fk or not target_fk:
@@ -306,10 +312,11 @@ class SQLiteMigration:
         conn = sqlite3.connect(self.database)
         try:
             cursor = conn.cursor()
-            if not self.auto_migrate and self._validate_columns(
-                cursor, table_name, columns,
-            ):
-                return
+            # Scope cannot be inferred from legacy owner or public columns.
+            if not self.auto_migrate or issubclass(model_class, ScopedMixin):
+                exists = self._validate_columns(cursor, table_name, columns)
+                if exists and not self.auto_migrate:
+                    return
             # 2. Create the absent table and its native relationship indexes.
             cursor.execute(create_table_sql)
             for field_name, field_info in model_class.model_fields.items():
@@ -335,7 +342,7 @@ class SQLiteMigration:
         False mode shares creation's projection and never repairs existing
         tables; incompatible names or marked constraints raise ValueError."""
         # 0. Use creation/validation rather than legacy ADD/DROP in false mode.
-        if not self.auto_migrate:
+        if not self.auto_migrate or issubclass(model_class, ScopedMixin):
             self.create_table(model_class)
             return
         # 1. Validate marked declarations before default-mode schema changes.
@@ -706,6 +713,7 @@ class SQLiteMigration:
 
 
 # Changelog
+# - 2026-12-13: Index parent scopes and refuse implicit scoped schema changes.
 # - 2026-11-12:
 #   - Share native physical projection between table creation and validation.
 #   - Add non-migrating registration without existing-table or ledger DDL.

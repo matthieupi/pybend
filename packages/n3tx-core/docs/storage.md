@@ -163,6 +163,12 @@ child's HTTP read policy or guarantee propagated caller credentials.
 
 ## Migrations
 
+**Scoped records:** `ScopedMixin` requires a parent URL in `scope`. SQLite
+creates `idx_<table>_scope` on new tables for equality lookups. It checks
+existing scoped columns even in automatic mode, instead of adding a default
+parent or dropping old columns. Review legacy attachments offline, back up
+metadata and bytes together, and assign verified parents explicitly.
+
 ```text
 SQLite model registration
   ├─ table absent → create in either mode
@@ -255,3 +261,7 @@ status, can initialize that ledger.
 
 Each migration commits separately. A later failure leaves earlier commits in
 place. `down()` cannot recover dropped data; keep a tested backup.
+
+## Changelog
+
+- 2026-12-13: Describe scope indexes and scoped-table compatibility checks.

@@ -1,14 +1,13 @@
 # n3tx-files
 
-Upload bytes through `POST /files/upload` and pass the returned `$id` to
-actions that accept `File`. **Stock downloads are public**, even with
-`public=False`. Set an explicit read policy before handling private data.
+Attach an upload to a saved local parent using its canonical `$id` as `scope`.
+The parent's current `read` rule governs metadata, downloads and listing.
+Its `update` rule governs changes. Upload also requires authentication.
 
 ```text
-201 upload response
-  ├─ $id = https://api.example/File/7 -> JSON argument {"file": <URL>}
-  ├─ id  = 7                          -> GET /File/7/download
-  └─ storage_key                      -> server-side byte lookup
+POST /files/upload     multipart: scope=https://api.example/Issue/2 + upload
+POST /files/for_scope  JSON: {"scope":"https://api.example/Issue/2"}
+GET  /File/7/download  authorize the parent of file 7 before streaming
 ```
 
 Use Python 3.10+, core and actors. Add `python-multipart` to the application
@@ -22,8 +21,9 @@ from n3tx_files import (
 ```
 
 Importing the package enables typed argument resolution. Configure a single
-`FileStore` per process, then include `File` in `create_app(models=...)` to
-register metadata storage and mount the byte routes.
+`FileStore` per process, then register `File` and its parent models in
+`create_app(models=...)`. No parent mixin or per-file grant is needed.
+Existing unscoped tables require a reviewed offline migration before use.
 
 | Guide | Contract |
 |---|---|
@@ -31,4 +31,8 @@ register metadata storage and mount the byte routes.
 | [Metadata and methods](docs/file.md#metadata-reference) | Fields, routes and authorization |
 | [Store protocol](docs/file.md#store-protocol) | Provider signatures and local byte lifecycle |
 | [Materialization](docs/file.md#typed-materialization) | Which inputs reload/authorize |
-| [Security and operations](docs/file.md#security-and-operations) | Public-read default and split-storage limits |
+| [Security and operations](docs/file.md#security-and-operations) | Scope and storage limits |
+
+## Changelog
+
+- 2026-12-13: Document parent-authorized attachments and scoped collections.

@@ -128,9 +128,10 @@ arguments before validation.
 
 ## Type-Driven File Materialization
 
-Import `n3tx_files` to materialize typed File arguments from canonical local
-absolute File URLs. Ordinary strings stay strings. Metadata authorization and byte
-access follow the [file contract](../packages/n3tx-files/docs/file.md).
+Import `n3tx_files` to materialize exact `File` arguments from a canonical
+local URL or a record carrying `$id`. The materializer ignores supplied
+metadata, reloads the stored file and checks its parent's read rule. Ordinary
+strings stay strings. See the [file contract](../packages/n3tx-files/docs/file.md).
 
 ## Streaming Endpoints
 
@@ -164,3 +165,7 @@ its lifecycle. Cancellation does not roll back completed effects.
 
 For a 404, check the prefix, instance ID and literal route. For a 403, check
 explicit method access first, then the model rule. Reproduce with DEBUG false.
+
+## Changelog
+
+- 2026-12-13: Clarify File argument identity and parent authorization.

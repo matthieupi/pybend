@@ -85,9 +85,12 @@ File URL parameter   -> current-service resolution and read check
 
 ## Source-reading policy
 
-Dict/instance File inputs do not repeat the URL authorization path. Default File
-reads are public; ensure_local currently requires LocalFileStore. Direct Python
-and raw actor calls are not equivalent to guarded HTTP. Consult current guides
-before relying on these boundaries, including the scalar-T annotation caveat.
+File inputs identify stored metadata; resolve the current parent for permission.
+`ensure_local` requires a local store and remains server-side. Direct Python
+CRUD is not guarded HTTP. Consult the [File guide](../../../packages/n3tx-files/docs/file.md).
 
 Inspect framework source only when docs/skills are insufficient, do not cover the intended implementation, or observed behavior contradicts docs. If source reveals a missing contract, update or propose docs/skills.
+
+## Changelog
+
+- 2026-12-13: Clarify the File scope boundary.
