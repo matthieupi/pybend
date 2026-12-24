@@ -376,14 +376,23 @@ class TestClassNameCrudMirrors:
             registered_models.clear()
             registered_models.update(saved)
 
-    def test_class_name_collection_marker_matches_table_name_list(self, tmp_path):
+    def test_class_name_collection_marker_matches_table_name_list(
+        self, tmp_path,
+    ):
+        """Explicit public LIST behaves identically on both route names."""
+        # 0. Arrange isolated storage and explicit collection access.
         saved = dict(registered_models)
         registered_models.clear()
         try:
             class MirrorListProduct(ProtoModel):
+                """Public collection fixture for route alias parity."""
+
                 __tablename__: ClassVar[str] = 'mirror_list_products'
                 __storable__: ClassVar[bool] = True
-                __access__: ClassVar[dict] = {'read': ANYONE}
+                __access__: ClassVar[dict] = {
+                    'read': ANYONE,
+                    'list': ANYONE,
+                }
                 name: str = Field(default='')
 
             app = create_app(
@@ -395,13 +404,16 @@ class TestClassNameCrudMirrors:
             MirrorListProduct.create(MirrorListProduct(name='B'))
             client = TestClient(app)
 
+            # 1. Exercise both collection routes.
             table_response = client.get('/mirror_list_products')
             class_response = client.get('/MirrorListProduct/_')
+            # 2. Assert identity and pagination parity.
             assert table_response.status_code == 200
             assert class_response.status_code == 200
             assert class_response.json() == table_response.json()
-            assert class_response.json()[0]['$schema'].endswith('/MirrorListProduct')
-            assert class_response.json()[0]['$id'].endswith('/MirrorListProduct/1')
+            first = class_response.json()[0]
+            assert first['$schema'].endswith('/MirrorListProduct')
+            assert first['$id'].endswith('/MirrorListProduct/1')
 
             table_page = client.get('/mirror_list_products?limit=1&offset=0')
             class_page = client.get('/MirrorListProduct/_?limit=1&offset=0')
@@ -862,3 +874,7 @@ class TestClassNameCrudMirrors:
         finally:
             registered_models.clear()
             registered_models.update(saved)
+
+
+# Changelog
+# - 2026-12-23: Grant explicit LIST on the collection route parity fixture.

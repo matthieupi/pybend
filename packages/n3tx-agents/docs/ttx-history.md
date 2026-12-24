@@ -36,6 +36,10 @@ They validate the saved declaration and scope and apply
 `user=None` for trusted internal calls. Protect the declaration, owner and scope
 from generic edits. This admin grant excludes User DMs.
 
+Each call loads its own fresh root. Matrix `AGENTIC` checks the command
+scope against the root it just authorized, before running configuration.
+SDK preparation independently rechecks history access.
+
 Scope binds a conversation to a reference without granting business access.
 History policy still applies after deletion of the source row. A non-null
 scope must match the saved value. Passing `None` skips that comparison;
@@ -161,3 +165,6 @@ and can leave partial history. Cancellation leaves completed tool effects intact
 
 See the [package cutover contract](../README.md#cutover-boundary) before using
 existing storage.
+
+<!-- Changelog
+- 2026-12-23: Clarify fresh history checks and command scope admission. -->

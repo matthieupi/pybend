@@ -1,10 +1,18 @@
-"""Native SQLite persistence, pooled connections and explicit row conversion.
+"""SQLiteStorage — pooled SQLite persistence for registered storable models.
 
-API: SQLiteStorage provides model CRUD, ordering, hydration and population.
-auto_migrate chooses native reconciliation or existing-table validation.
-Boundary: StorableMixin validates model updates and caller conditions; storage
-executes trusted SQL predicates and does not enforce route authorization.
-Integration: inject a registered backend through model registration."""
+StorableMixin validates updates; SQLiteStorage binds rows and hydrates models.
+    create(model_class, data)           → saved model
+    get(model_class, id)                → model or None
+    list(model_class, limit=None, ...)  → models or a page when limited
+    update(model_class, id, data), delete(model_class, id) → None
+
+Register before use. Default auto_migrate=True reconciles existing tables.
+Authorize first. Writes commit independently outside _transaction().
+
+    storage = SQLiteStorage(database='catalog.db')
+    Product.set_storage(storage)
+    storage.create_table(Product)
+    products = Product.list()"""
 
 import asyncio
 import contextlib
@@ -32,6 +40,7 @@ from n3tx_core.utils.where import query_field
 from n3tx_core.models.ref import Ref, is_ref_url, local_ref_id, public_id_url
 from .abstract_storage import AbstractStorage
 from .sqlite_migration import SQLiteMigration
+from .utils import intersect_sql
 
 logger = logging.getLogger('n3tx.storage')
 
@@ -548,15 +557,13 @@ class SQLiteStorage(AbstractStorage):
         filter_params = []
 
         # Optional ids filter: WHERE id IN (?, ?, ...)
-        if ids is not None and ids:
+        if ids:
             placeholders = ','.join('?' * len(ids))
-            id_clause = f"id IN ({placeholders})"
-            if sql_filter and sql_filter[0]:
-                clause = f"({sql_filter[0]}) AND {id_clause}"
-                filter_params = list(sql_filter[1] or []) + list(ids)
-                sql_filter = (clause, filter_params)
-            else:
-                sql_filter = (id_clause, list(ids))
+            selected = (f"id IN ({placeholders})", list(ids))
+            sql_filter = (
+                selected if sql_filter is None
+                else intersect_sql(sql_filter, selected)
+            )
 
         if sql_filter is not None:
             clause, params = sql_filter
@@ -918,3 +925,4 @@ class SQLiteStorage(AbstractStorage):
 #   defaults and integer Boolean round trips for marked physical columns.
 # - 2026-12-12: Share native inserts with caller-owned SQLite transactions.
 # - 2026-12-17: Compose synchronous CRUD in a private SQLite transaction.
+# - 2026-12-24: Intersect selected IDs before counting and paging.

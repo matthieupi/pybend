@@ -89,8 +89,8 @@ SQLite uses native column/NULL ordering
 without a secondary tie order; no requested order means no promised sort.
 Count/page reads are not one concurrent snapshot.
 
-**Private direct lists require SQL-capable policy.** AUTHENTICATED alone permits
-anonymous lists; see [SQL pushdown](AUTHORIZATION.md#sql-pushdown).
+**Lists require SQL-capable policy.** AUTHENTICATED excludes anonymous
+requests; see [SQL pushdown](AUTHORIZATION.md#sql-pushdown).
 
 ## Get Single Resource
 
@@ -153,3 +153,7 @@ have no nested CRUD routes. Registered link models have their own collections.
 
 [Full curl workflow](GETTING_STARTED.md#test-your-api) ·
 [Client types](API_DATA_MODELS.md#typescript-interface)
+
+## Changelog
+
+- 2026-12-23: Clarify anonymous collection access.

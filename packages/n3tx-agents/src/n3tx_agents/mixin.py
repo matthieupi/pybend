@@ -1,24 +1,30 @@
-"""AgentMixin — model policy over native Matrix and the single SDK loop.
+"""AgentMixin — own model execution policy via __agent__ and Matrix.
 
-API: ctx/tools/run_config resolve trusted policy; agentic/agentic_stream route
-through Matrix AGENTIC; run/run_stream are guarded execution seams requiring a
-saved TTX. AGENTIC requires an explicit callee AccessRule and metadata caller.
+API: __bootstrap__(models, options) selects TTX and optional provisioning.
+ctx(), tools(), run_config(task, **kwargs) resolve trusted policy.
+await agentic(task, *, ttx=None, **kwargs) returns a result dictionary;
+agentic_stream yields events. AGENTIC routes to run/run_stream with saved TTX.
+await GENERATE(data, instructions=None, tools=None, user=None, scope=None)
+returns an extracted instance or None without issuing CREATE.
 
-GENERATE returns the typed agent answer without issuing CREATE.
+Import n3tx_agents before declaring __agent__ models and register TTX storage.
+AGENTIC requires an explicit callee AccessRule. GENERATE uses the receiving
+model's action policy on HTTP and Matrix and always requires a caller ID.
 Boundary: AGENTIC commands never select providers, prompts, tools or retries.
 Trusted CallConfig crosses Matrix in task-local Python state. History policy
-is separate from fresh application business guards. No HTTP agent execution
-route or universal stock-agent grant is installed."""
+is separate from fresh application business guards. AGENTIC is Matrix-only.
+Usage: draft = await Prospect.GENERATE("Ada", user=caller)"""
 
 import json
 import logging
+from functools import partial
 
 from pydantic_core import to_jsonable_python
 from typing_extensions import Self
 
 from n3tx_core import config
 from n3tx_core.authorize import (
-    AUTHENTICATED, AccessContext, AccessDenied, AccessRule, DefaultResolver,
+    AccessContext, AccessDenied, AccessRule, DefaultResolver,
 )
 from n3tx_core.models.proto_schema import run_pipeline
 from n3tx_core.models.ref import Ref
@@ -30,6 +36,7 @@ from n3tx_actors.tx import TX
 from n3tx_threads import TTX
 
 from .agent import Agent, CallConfig, _trusted_call
+from .history import _assert_scope
 from .utils import _agent_addr, _build_instance_text, _caller_user
 
 
@@ -87,6 +94,24 @@ class AgentMixin:
     Compose through __agent__ before defining models; register TTX storage.
     Applications must explicitly declare AGENTIC and keep fresh domain guards
     in run/run_stream. History ownership never grants business access."""
+
+    @staticmethod
+    def __bootstrap__(models, options):
+        """Select history and defer explicit provisioning until tables exist."""
+        # 0. Importing the capability alone must not install history.
+        assistant = options.pop("app_agent", None)
+        if assistant is None and not any(
+            getattr(model, "__agent__", False)
+            or getattr(model, "__thread_roots__", False)
+            for model in models
+        ):
+            return (), None
+        # 1. Empty configuration selects storage without writing a profile.
+        if not assistant:
+            return (TTX,), None
+        from .app_agent import provision_app_agent
+
+        return (TTX,), partial(provision_app_agent, assistant)
 
     @fullmethod
     def ctx(target) -> str:
@@ -177,12 +202,13 @@ class AgentMixin:
         )
 
     @classmethod
-    @expose_route("/generate", methods=["POST"], access=AUTHENTICATED)
+    @expose_route("/generate", methods=["POST"])
     async def GENERATE(
         cls, data: str | dict[str, object], instructions: str = None,
         tools: list[str] = None, user: dict = None, scope: str = None,
     ) -> Self | None:
         """Return the extracted model or None; the caller decides to save."""
+        # 0. Even a public model policy cannot enable anonymous inference.
         if not user or not user.get("user_id"):
             raise MethodError("GENERATE requires a caller", 403)
         if not isinstance(data, (str, dict)):
@@ -234,9 +260,7 @@ class AgentMixin:
         owner = Agent.get_history(
             data.get("ttx_ref"), user=caller, action="update",
         )
-        owner = Agent.authorize_history(
-            owner, user=caller, action="update", scope=data.get("scope"),
-        )
+        _assert_scope(owner.data["scope"], data.get("scope"))
         trusted = _trusted_call.get()
         if trusted is None:
             call = target.run_config(task, user=caller, scope=data.get("scope"))
@@ -354,3 +378,6 @@ class AgentMixin:
 #   Preserve legacy callers, context restoration and native streaming.
 # - 2026-10-31: Forward explicit business scope through native agent adapters.
 #   Normalize documentation and source layout.
+# - 2026-12-23: Resolve GENERATE access on the receiving model.
+# - 2026-12-23: Assert command scope on the freshly authorized AGENTIC root.
+# - 2026-12-24: Select execution storage and explicit assistant provisioning.

@@ -50,8 +50,9 @@ methods get action routes. Capability `register_view_routes` and
 File byte routes.
 
 For custom actions, body fields override query values. The parser skips null
-and omitted values and calls the annotated type for ordinary inputs. Union
-annotations can fail with 422 here even when direct HTTP accepts them.
+and omitted values and calls the annotated type for ordinary inputs.
+After authorization, actor and direct HTTP share strict union and typed
+list validation. Invalid values return 422 without invoking the action.
 See [ActorModel](actor-model.md) for caller injection and access checks.
 
 SSE sends `event: chunk|done|error` and `data: <serialized TX>`. For a
@@ -145,3 +146,7 @@ Configured remotes are **not an allowlist**: unconfigured entity URLs can receiv
 the fallback service token. Restrict destinations before dispatch and enforce
 egress/SSRF controls. MatrixReferenceResolver may block synchronous storage
 during remote resolution.
+
+## Changelog
+
+- 2026-12-23: Document shared post-authorization HTTP conversion.

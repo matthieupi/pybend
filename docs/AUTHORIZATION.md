@@ -79,8 +79,8 @@ the available context. Create and class actions have no existing resource:
 ### Composing Rules
 
 `OWNER | ROLE('admin')` admits either group. Use `&` to require both conditions
-or `~` to negate one. Verify the SQL result too: `AUTHENTICATED & Where(...)`
-still admits anonymous direct list queries matching the predicate.
+or `~` to negate one. `AUTHENTICATED & Where(...)` requires an identified
+caller as well as a matching row.
 
 ### The Where Rule
 
@@ -96,10 +96,10 @@ especially in negated/composite predicates.
 |---|---|---|
 | Schema / HTML shell | Public discovery/presentation | No entity access grant |
 | Direct create/read/update/delete | Resolver authorization | Python calls bypass it |
-| Direct list | SQL policy only | AUTHENTICATED / None-filter gaps below |
+| Direct list | `list` SQL policy | No member evaluation |
 | Direct action | Explicit rule or resolver, caller injection | Body operations need target checks |
 | Actor HTTP | NetworkAPI interceptor and handlers | Check each configured adapter/path |
-| Raw TX | Actor handler/dispatch | May bypass HTTP interceptors |
+| Raw TX LIST | `list` SQL for `meta.user`, even `{}` | Absent/None is trusted internal |
 | Agent tool | TX execution | Discovery grants no permission |
 | Python CRUD | Trusted application code | No automatic route policy |
 | Hydrated/populated child | Storage/serialization | No independent child HTTP read check |
@@ -117,14 +117,17 @@ Direct API request (JWT path)
 
 ### SQL Pushdown
 
-Direct lists call `DefaultResolver.sql_filter_for()` without evaluating individual
-rows. The resulting condition applies before counting and paging.
+Direct HTTP and caller-bound ActorModel LIST use
+`DefaultResolver.sql_filter_for()` with action `list`. Generated actor HTTP
+also keeps its `read` SQL restriction. Each predicate is ANDed with native
+`where` before counting and paging. No individual member is evaluated.
+Declare `list: ANYONE` explicitly for a public collection.
 
 | List rule | What a caller can see |
 |---|---|
 | `OWNER` | Only the caller's rows; none anonymously |
-| `AUTHENTICATED` | All rows, **even anonymously**: SQL is `1=1` |
-| Custom rule returning `None` for SQL | Unrestricted; AND/OR also return `None` if a child does |
+| `AUTHENTICATED` | All rows when identified, none anonymously |
+| Missing or unsupported SQL | Access denied, not an unrestricted query |
 | `FOLLOWER` | An authenticated caller missing `following` gets all rows; supply the graph before using this rule |
 
 Compare both `data` and `meta.total` for anonymous and other-user requests.
@@ -174,3 +177,4 @@ boundary: [remote adapters](../packages/n3tx-actors/docs/network-adapters.md#rem
 ## Changelog
 
 - 2026-12-13: Explain live parent checks and single-scope listing.
+- 2026-12-23: Describe shared caller-bound collection policy and refusal.

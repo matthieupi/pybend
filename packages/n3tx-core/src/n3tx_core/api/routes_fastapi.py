@@ -1,9 +1,11 @@
-"""Generate direct FastAPI CRUD and model-action authorization boundaries.
+"""routes_fastapi — generate direct FastAPI routes via register_routes().
 
 API: register_routes installs model CRUD/schema and exposed-action factories.
 Collection handlers decode native where/ordering inside resolver SQL policy.
 Model and storage layers validate fields and own selection/counting; action
-handlers retain caller injection and the opt-in threaded dispatch bridge."""
+handlers retain caller injection and the opt-in threaded dispatch bridge.
+After model registration, call register_routes() and mount router on the
+app. Only middleware supplies request.state.user, never action inputs."""
 
 import asyncio
 import inspect
@@ -11,15 +13,12 @@ import json
 import logging
 from inspect import signature
 from typing import Any, Dict, ForwardRef, List, get_args, get_origin
-from types import UnionType
-from typing import Annotated, Union, get_type_hints
+from typing import Annotated, get_type_hints
 from typing_extensions import Self
 
 from fastapi import APIRouter, Body, HTTPException, Path, Query, Request
 from fastapi.responses import StreamingResponse
-from pydantic import (
-    BaseModel, InstanceOf, PlainSerializer, TypeAdapter, ValidationError,
-)
+from pydantic import InstanceOf, PlainSerializer, ValidationError
 
 from n3tx_core import config
 from n3tx_core.models.storable_mixin import StorableMixin
@@ -27,7 +26,7 @@ from n3tx_core.utils.erroring import get_traceback_info, MethodError
 from n3tx_core.utils.registrar import registered_models
 from n3tx_core.utils.typer import flatten_refs
 from n3tx_core.utils.populate import parse_populate
-from n3tx_core.utils.materialize import materialize_arg
+from n3tx_core.utils.materialize import materialize_http_arg
 from n3tx_core.utils.decorators import exposed_method_info
 from n3tx_core.authorize import AccessContext, DefaultResolver, AccessDenied
 
@@ -405,7 +404,7 @@ def _resolve_user(type_hint, request):
     return user_dict
 
 
-def make_custom_post(attr, model_class, route_path):
+def make_custom_post(attr, model_class, route_path, *, action=None):
     """Build an action handler with policy and reserved caller injection."""
     # 0. Inspect the callable and its explicit action-policy declaration.
     sig = signature(attr)
@@ -418,19 +417,14 @@ def make_custom_post(attr, model_class, route_path):
     endpoint_info = getattr(attr, '__endpoint__', {})
     custom_access = endpoint_info.get('access', None)
 
-    def _check_access(request, model_class, action, resource=None):
+    action = action or attr.__name__
+
+    def _check_access(request, resource=None):
         """Authorize the action without treating its body as a CRUD patch."""
         # 0. Prefer explicit method policy over model action fallback.
         ctx = _build_context(request, model_class, action, resource=resource)
         try:
-            if custom_access:
-                if not custom_access.evaluate(ctx):
-                    raise AccessDenied(
-                        action=action, model=model_class.__name__,
-                        user_id=ctx.user_id,
-                    )
-            else:
-                _resolver.authorize(ctx)
+            _resolver.authorize(ctx, explicit=custom_access)
         except AccessDenied as e:
             raise HTTPException(status_code=403, detail=str(e))
 
@@ -450,32 +444,13 @@ def make_custom_post(attr, model_class, route_path):
                     status_code=400, detail=f"Missing field: {name}",
                 )
             try:
-                raw = await materialize_arg(
-                    raw, param_type, user=_get_user(request),
-                    context={'route': route_path, 'param': name},
+                parsed_args[name] = await materialize_http_arg(
+                    name, raw, param_type, user=_get_user(request),
+                    route=route_path,
                 )
-                if (
-                    isinstance(param_type, type)
-                    and issubclass(param_type, BaseModel)
-                ):
-                    parsed_args[name] = (
-                        raw if isinstance(raw, param_type)
-                        else param_type(**raw) if isinstance(raw, dict)
-                        else param_type.parse_obj(raw)
-                    )
-                elif get_origin(param_type) in (UnionType, Union, list):
-                    parsed_args[name] = TypeAdapter(param_type).validate_python(
-                        raw, strict=True,
-                    )
-                else:
-                    parsed_args[name] = param_type(raw)
-            except Exception as e:
-                if isinstance(e, MethodError):
-                    raise HTTPException(
-                        status_code=e.status_code, detail=e.message,
-                    )
+            except MethodError as e:
                 raise HTTPException(
-                    status_code=422, detail=f"Invalid field '{name}': {e}",
+                    status_code=e.status_code, detail=e.message,
                 )
         # 1. Caller identity comes exclusively from the request context.
         if 'user' in sig.parameters:
@@ -494,7 +469,7 @@ def make_custom_post(attr, model_class, route_path):
         instance = model_class.get(id)
         if not instance:
             raise HTTPException(status_code=404, detail="Not found")
-        _check_access(request, model_class, attr.__name__, resource=instance)
+        _check_access(request, resource=instance)
         parsed_args = await _parse_args(request, data)
         # 1. Invoke the action and adapt async generators to SSE responses.
         try:
@@ -539,7 +514,7 @@ def make_custom_post(attr, model_class, route_path):
     ):
         """Authorize a class/static action and adapt its inputs and result."""
         # 0. Authorize the action without an instance resource.
-        _check_access(request, model_class, attr.__name__)
+        _check_access(request)
         parsed_args = await _parse_args(request, data)
         # 1. Invoke the action and adapt async generators to SSE responses.
         try:
@@ -674,7 +649,9 @@ def register_routes():
 
                 return_type = _resolve_custom_return_type(attr, model_class)
 
-                handler = make_custom_post(attr, model_class, full_route)
+                handler = make_custom_post(
+                    attr, model_class, full_route, action=exposed.name,
+                )
                 # DEBUG wraps results in a dict, not the declared return type.
                 resp_model = (
                     None if config.DEBUG
@@ -700,6 +677,7 @@ __all__ = ["router", "register_routes", "register_route"]
 
 
 # Changelog
+# - 2026-12-23: Authorize exact exposed names via the shared resolver.
 # - 2026-12-12: Honor omitted action defaults and validate unions/typed lists.
 # - 2026-11-10: Import native collection where/ordering and HTTP 422 mapping;
 #   retain current custom-action caller injection and threaded dispatch.

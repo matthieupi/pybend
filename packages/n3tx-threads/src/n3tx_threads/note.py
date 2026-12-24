@@ -1,44 +1,31 @@
-"""Typed Note content and explicit NoteMixin host actions.
+"""Note — host-linked text stored in notes via NoteMixin.
 
-API: Note validates text; NoteMixin exposes NOTE/NOTES on composed hosts.
-TTX owns canonical storage and kind registration; ingress owns authorization.
-Import from n3tx_threads and compose NoteMixin before the host ActorModel.
-The class example uses n3tx_actors.models.actor_model.ActorModel."""
+NOTE(message, user=None) stores one nonblank description; NOTES(user=None)
+lists notes for that host. Compose NoteMixin before the host ActorModel;
+create_app calls __bootstrap__(models, options) to select Note. Register
+Note explicitly for manual storage. Authorize on the host, not through
+generic Note CRUD.
+    saved = email.NOTE("Call tomorrow", user=caller)
+    assert saved.target == email.addr"""
 
 from __future__ import annotations
 
-from pydantic import Field, field_validator
+from pydantic import Field
 
+from n3tx_core.authorize import NEVER
 from n3tx_core.utils.decorators import expose_route
 
-from .ttx import TTX
+from .ttx import _Envelope
 
 
-class Note(TTX, auto_register=False):
-    """Note — typed NOTE envelope with strictly textual desc content.
+class Note(_Envelope, auto_register=False):
+    """Store whitespace-preserving text at the host address."""
 
-    API Surface:
-        tx() / ttx() — Inherited transport/storage conversion
-        create() / get() / save() — Canonical typed persistence
-        list() / update() / delete() — Exact-kind native-shaped projections
-
-    The split: desc is authoritative and becomes data["desc"]. Numeric-looking
-    text stays text; nonblank validation preserves the supplied whitespace.
-
-    Usage:
-        note = Note(source="users/1", target="emails/42", desc="123")
-        assert note.tx().data == {"desc": "123"}"""
-
+    __tablename__ = "notes"
+    __access__ = {"*": NEVER}
     name: str = "NOTE"
+    kind: str = Field(default="Note", strict=True)
     desc: str = Field(strict=True)
-
-    @field_validator("desc")
-    @classmethod
-    def _nonblank(cls, value: str) -> str:
-        """Reject blank note content without trimming valid text."""
-        if not value.strip():
-            raise ValueError("Note description must not be blank")
-        return value
 
 
 class NoteMixin:
@@ -48,14 +35,13 @@ class NoteMixin:
         NOTE(message, user) — Persist and return a Note targeting self.addr
         NOTES(user)         — Return all Notes targeting self.addr
 
-    The split: host policy controls access; Note owns typed content; canonical
-    TTX owns persistence. No host fields, pointer or container are introduced.
-    Inherit this mixin before the host ActorModel base; register host and TTX.
+    Host policy controls access; Note owns content and persistence.
+    Inherit before ActorModel. Bootstrap selects Note with the host.
     No global __notes__ flag or actor handler is installed. Direct HTTP and
     ActorModel dispatch inject named user from trusted transport context.
 
-    Authorization belongs to the configured ingress: HTTP uses native action
-    policies; raw ActorModel dispatch lacks the same default-policy fallback.
+    Authorization belongs to host action policies at the configured ingress.
+    Caller-free internal TX and direct Python calls are trusted.
     The mixin adds no authorization checks.
     Direct Python calls are trusted; no extra CRUD guard, saved-host check or
     fresh host reload occurs here. Calls create a fresh envelope with users/<id>
@@ -69,9 +55,14 @@ class NoteMixin:
             __storable__ = True
             subject: str
 
-        # After registering host/TTX storage and supplying a trusted caller:
+        # After registering host/Note storage and supplying a trusted caller:
         note = email.NOTE("Hello", user=caller)
         notes = email.NOTES(user=caller)"""
+
+    @staticmethod
+    def __bootstrap__(models, options):
+        """A selected host requires Note storage and no provisioning."""
+        return (Note,), None
 
     @expose_route("/NOTE", methods=["POST"])
     def NOTE(self, message: str, user: dict | None = None) -> Note:
@@ -79,7 +70,7 @@ class NoteMixin:
         # 0. Derive identity from trusted caller context, never action data.
         user_id = (user or {}).get("user_id")
         source = f"users/{user_id}" if user_id is not None else "anonymous"
-        # 1. Typed validation and canonical storage own note persistence.
+        # 1. Let Note validate and store the description.
         return Note.create(Note(
             source=source, target=self.addr,
             desc=message, user_owner=user_id,
@@ -90,9 +81,12 @@ class NoteMixin:
         """List self.addr Notes; authorization belongs to the calling boundary.
 
         user remains available for native caller injection compatibility."""
-        # 0. Filter host target and projected Note kind in native storage.
-        return Note.list(sql_filter=("target = ?", [self.addr]))
+        return Note.list(where={"target": self.addr})
 
 
 # Changelog (Python has no block-comment syntax).
 # - 2026-11-10: Move Note and NoteMixin from ttx without behavior changes.
+# - 2026-12-23: Persist Note directly under host-only actions.
+# - 2026-12-23: Isolate host note permissions from execution operations.
+# - 2026-12-23: Use shared nonblank validation for strict note text.
+# - 2026-12-24: Declare host storage dependencies on NoteMixin.

@@ -1,13 +1,14 @@
-"""Protect canonical TTX execution through native Matrix and SDK boundaries.
+"""test_ttx_execution — verify TTX admission via Matrix and SDK tests.
 
-Fresh agent-root owner/admin policy protects one canonical protocol journal.
-Real TestModel execution covers guarded context, continuation and tool routing.
-No app activation, provider calls or legacy identity migration occurs."""
+execution(tmp_path, monkeypatch) yields a registered synthetic actor, scope,
+owner and Matrix. Pytest injects the fixture; writes use disposable SQLite
+and SDK TestModel only. Run pytest -q -k ttx_execution in the agent suite."""
 
 from contextlib import closing
 from queue import Empty
 import sqlite3
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 from pydantic_ai import models
@@ -151,6 +152,27 @@ def _command(env, task="Synthetic task", *, user=USER):
         },
         meta={"user": user},
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("archived", [False, True])
+async def test_scope_admission_reads_one_fresh_root(execution, archived):
+    """Check scoped ingress independently of later SDK preparation."""
+    env = execution
+    tx = _command(env)
+    reference = tx.data["ttx_ref"]
+    tx.data["scope"] = reference
+    if archived:
+        TTX.update(env.owner.id, {"archived": True})
+    # 0. Each independent boundary needs a fresh active-first lookup.
+    with patch.object(TTX, "get", wraps=TTX.get) as get:
+        assert Agent.get_history(reference, user=USER).archived is archived
+        direct = get.call_count
+        get.reset_mock()
+        with pytest.raises(ValueError, match="scope does not match"):
+            await env.executor.AGENTIC(tx.data, tx)
+        expected = 2 if archived else 1
+        assert (direct, get.call_count) == (expected, expected)
 
 
 @pytest.mark.asyncio
@@ -310,3 +332,4 @@ async def test_append_failure_stops_flush_and_guarded_failure_resets_context(
 #   Prove AGENTIC scope denial precedes overridable agentic dispatch.
 # - 2026-11-12: Require declared owner/admin roots, canonical context and
 #   child/RETURN capture; reject retired numeric options before preparation.
+# - 2026-12-23: Count active and archived reads at scoped AGENTIC ingress.

@@ -82,6 +82,13 @@ or `updated.model_response()` for an enriched response. `list(ids=[1, 2])`
 selects IDs. With `sql_filter=('price > ?', [10])`, the mixin combines that
 trusted condition and the public `where` with AND before calling the backend.
 
+`storage.utils.intersect_sql` groups each server `(clause, params)` before
+joining with AND. SQLite adds selected IDs the same way before counting and
+paging. Supply one value per anonymous `?` in each group. Named or numbered
+bindings, comments, statement delimiters and unbalanced groups or quotes
+raise `ValueError`. This checks composition, not SQL syntax or safety for
+untrusted input. Only pass application-owned SQL.
+
 Shared [predicate syntax](../../../docs/API_CRUD_ENDPOINTS.md#list-resources)
 supports comparisons, membership, literal text contains and `$or`/`$and`.
 Invalid names/operators/values or non-finite/out-of-range numbers raise ValueError.
@@ -279,3 +286,4 @@ place. `down()` cannot recover dropped data; keep a tested backup.
 
 - 2026-12-13: Describe scope indexes and scoped-table compatibility checks.
 - 2026-12-17: Document private SQLite transactions and pool cleanup.
+- 2026-12-24: Document grouped LIST predicates and positional binding checks.

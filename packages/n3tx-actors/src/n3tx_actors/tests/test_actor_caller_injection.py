@@ -2,6 +2,7 @@
 
 Synthetic actions cover metadata authority, detached identity dictionaries,
 native SQLite caller lookup, descriptor scopes, and unchanged raw handlers.
+Absent callers bypass policy; anonymous callers require an explicit grant.
 These internal requests do not claim HTTP authentication or policy parity."""
 
 from copy import deepcopy
@@ -15,7 +16,7 @@ from n3tx_actors.matrix import Matrix
 from n3tx_actors.models.actor_model import ActorModel
 from n3tx_actors.tx import TX
 from n3tx_core import config
-from n3tx_core.authorize import ROLE
+from n3tx_core.authorize import ANYONE, ROLE
 from n3tx_core.models import proto_dump
 from n3tx_core.models.proto_model import ProtoModel
 from n3tx_core.storage.sqlite_storage import SQLiteStorage
@@ -229,7 +230,7 @@ async def test_deleted_caller_returns_403_without_execution(caller_boundary):
     assert calls == []
 
 
-@pytest.mark.parametrize('meta', [{}, {'user': None}, {'user': {}}])
+@pytest.mark.parametrize('meta', [{}, {'user': None}])
 async def test_missing_caller_injects_none(caller_boundary, meta):
     """Absent caller metadata never promotes a body identity."""
     # 0. Arrange a body that would be usable as a caller dictionary.
@@ -237,6 +238,40 @@ async def test_missing_caller_injects_none(caller_boundary, meta):
     # 1. Invoke an action with a required named caller parameter.
     response = await request_once(caller_boundary, 'dictionary', body, meta)
     # 2. Assert None injection, not authentication or body fallback.
+    assert not response.is_error, response.data
+    assert response.data == {'caller': None}
+    assert caller_boundary[-1] == [None]
+
+
+async def test_anonymous_caller_denied_without_effects(caller_boundary):
+    """Empty caller metadata is anonymous, not a trusted internal call."""
+    # 0. Arrange a body identity that cannot satisfy authentication.
+    body = {'user': {'user_id': 99, 'nested': {'roles': ['admin']}}}
+    # 1. Invoke the default AUTHENTICATED action as an anonymous caller.
+    response = await request_once(
+        caller_boundary, 'dictionary', body, {'user': {}},
+    )
+    # 2. Assert denial occurs before action side effects.
+    assert response.is_error
+    assert response.data['code'] == 403
+    assert caller_boundary[-1] == []
+
+
+async def test_public_anonymous_caller_injects_none(
+    caller_boundary, monkeypatch,
+):
+    """Exact public action policy allows None, never the body identity."""
+    # 0. Grant only this action anonymous access on the isolated model.
+    model = caller_boundary[1]
+    monkeypatch.setattr(
+        model, '__access__', {'dictionary': ANYONE}, raising=False,
+    )
+    body = {'user': {'user_id': 99, 'nested': {'roles': ['admin']}}}
+    # 1. Invoke the explicitly public action with an anonymous caller.
+    response = await request_once(
+        caller_boundary, 'dictionary', body, {'user': {}},
+    )
+    # 2. Assert the body identity is not promoted into the caller.
     assert not response.is_error, response.data
     assert response.data == {'caller': None}
     assert caller_boundary[-1] == [None]
@@ -340,3 +375,4 @@ async def test_nonexposed_handler_keeps_data_and_tx(caller_boundary):
 # Changelog
 # - 2026-11-09: Cover Matrix caller injection and native SQLite lookup with
 #   isolated synthetic models, reserved body inputs, and correlated replies.
+# - 2026-12-23: Distinguish absent, anonymous, and public anonymous callers.

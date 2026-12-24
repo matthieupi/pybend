@@ -1,9 +1,12 @@
-"""Provide persistence operations for registered N3TX models.
+"""StorableMixin — validate updates and delegate model CRUD to storage.
 
-API: StorableMixin delegates CRUD to injected storage and validates updates.
-Boundary: list compiles caller conditions alongside trusted SQL restrictions;
-direct Python CRUD does not enforce route authorization.
-Integration: registration attaches storage through set_storage()."""
+Registration calls set_storage(backend). Use create(data), get(id), save(),
+update(id, data) and delete(id) for individual records. Writes persist
+immediately. list(sql_filter=None, ..., where=None) combines trusted SQL
+and public conditions, returning rows or a page when limited. Direct Python
+CRUD does not enforce route authorization.
+
+    rows = Product.list(where={'active': True})"""
 
 import logging
 from typing import ClassVar, Any, List, Union
@@ -13,6 +16,7 @@ from pydantic import AliasChoices, BaseModel, ValidationError
 from n3tx_core.storage.abstract_storage import (
     AbstractStorage as StorageInterface,
 )
+from n3tx_core.storage.utils import intersect_sql
 from n3tx_core.utils.typer import Ref
 from n3tx_core.utils.descriptors import fullmethod
 from n3tx_core.utils.introspection import get_fk_list_fields
@@ -100,7 +104,10 @@ class StorableMixin:
         """Persist a model instance using its storage representation."""
         # 0. Extract fields and unwrap typed references for storage.
         data_dict = data._storage_dict(exclude_unset=True)
-        if getattr(cls, "__documentable__", False) and data_dict.get("documents"):
+        if (
+            getattr(cls, "__documentable__", False)
+            and data_dict.get("documents")
+        ):
             raise ValueError("Use DOCUMENT after creating the record")
         for k, v in data_dict.items():
             if isinstance(v, Ref):
@@ -127,11 +134,11 @@ class StorableMixin:
         invalid names or conflicting directions raise ValueError."""
         # 0. Compile caller conditions without replacing trusted restrictions.
         if where is not None:
-            clause, params = compile_where(cls, where)
-            if sql_filter and sql_filter[0]:
-                clause = f'({sql_filter[0]}) AND ({clause})'
-                params = [*(sql_filter[1] or []), *params]
-            sql_filter = (clause, params)
+            compiled = compile_where(cls, where)
+            sql_filter = (
+                compiled if sql_filter is None
+                else intersect_sql(sql_filter, compiled)
+            )
         # 1. Preserve backend kwargs and forward only requested ordering.
         kwargs = {
             'sql_filter': sql_filter, 'limit': limit, 'offset': offset,
@@ -306,3 +313,4 @@ class StorableMixin:
 # - 2026-11-02: Forward optional list ordering to storage.
 # - 2026-11-02: Compile optional where conditions before storage delegation.
 # - 2026-11-10: Restore native list filtering and ordering from 123d825.
+# - 2026-12-24: Intersect compiled conditions using storage predicate rules.

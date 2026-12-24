@@ -35,7 +35,38 @@ Read both backend and frontend guides for cross-stack changes. Use package
 guides for implementation details and `docs/` for shared contracts. Check
 historical examples, generated snapshots and `.project/` notes against current APIs.
 
+## Markdown callouts
+
+In user-facing responses, documentation and artifacts, use GitHub Markdown
+alerts: `> [!NOTE]` for context, `> [!TIP]` for helpful advice,
+`> [!IMPORTANT]` for essential information, `> [!WARNING]` for urgent risks
+and `> [!CAUTION]` for potential negative outcomes. Follow the marker with
+a quoted blank line (`>`), then the quoted body. Example:
+
+> [!NOTE]
+>
+> Composition roots wire policy; domain owners implement it.
+
 ## Architectural Constraints
+
+> [!WARNING]
+>
+> A generic mechanism must never contain knowledge of a specific downstream
+> consumer. Extending the system with a new capability should not require
+> modifying its generic dispatcher, persistence engine, authorization
+> resolver or transport. Never import consumers or hardcode their names,
+> workflows, payloads, types or operation branches in generic mechanisms.
+> Keep schema resolution and storage strategy independent of consumers.
+> Keep required protocol logic generic. Domain owners define operations
+> through existing native hooks. Composition roots wire policy, never
+> implement it. Do not invent a registry or weaken authorization.
+>
+> **Deletion test:** If we deleted the downstream module tomorrow, would we
+> have to edit the upstream generic implementation? If so, investigate
+> reversed dependencies beyond unwiring the module. `DOCUMENT` belongs to the
+> opted-in capability, not an `ActorModel` dispatch branch. Preserve trusted
+> caller, target and permission checks. Likewise, an application's `Person`
+> model should not import an optional Mail module.
 
 - Import capabilities before declaring models and register storables explicitly.
   Keep validation, policies, actions and UI hints on the model. Use generated

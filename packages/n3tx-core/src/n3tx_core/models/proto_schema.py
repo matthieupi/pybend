@@ -1,4 +1,8 @@
-"""Proto schema pipeline — composable stages for ProtoModel schema generation.
+"""proto_schema — derive ProtoModel JSON schemas via registered stages.
+
+run_pipeline(cls, pipeline='default') returns a schema dict. Importing this
+module registers the default stages. Extensions change process-wide order;
+use get_pipeline() to inspect it. Example: schema = run_pipeline(Product).
 
 Each function is a pure dict → dict transformation:
 
@@ -18,16 +22,15 @@ The 'default' pipeline produces the full frontend schema. Additional
 pipelines (e.g., 'llm') can be registered for different consumers,
 each with their own ordered stages.
 
-access() and ui() will move to mixins (AccessMixin, ViewableMixin)
-when those are introduced — each mixin's schema() will call super().schema()
-then apply its own stage.
-"""
+Serialized access rules describe policy; callers still need authorization."""
 
 import logging
 from typing import get_origin, get_args
 
 from n3tx_core import config
-from n3tx_core.utils.introspection import collect_all_referenced_models, _is_self_ref
+from n3tx_core.utils.introspection import (
+    collect_all_referenced_models, _is_self_ref,
+)
 from n3tx_core.utils.typer import Ref
 
 logger = logging.getLogger('n3tx.schema')
@@ -67,8 +70,7 @@ def register_stage(name: str, func, *, after: str = None, before: str = None,
         pipeline: Pipeline name (default: 'default').
 
     If neither after nor before, appends to the end.
-    Non-existent pipelines are auto-created.
-    """
+    Non-existent pipelines are auto-created."""
     if after and before:
         raise ValueError("Specify 'after' or 'before', not both")
 
@@ -78,7 +80,8 @@ def register_stage(name: str, func, *, after: str = None, before: str = None,
     existing = {n for n, _ in stages}
     if name in existing:
         raise ValueError(
-            f"Schema pipeline stage '{name}' already registered in '{pipeline}' pipeline. "
+            f"Schema pipeline stage '{name}' already registered "
+            f"in '{pipeline}' pipeline. "
             f"Registered stages: {[n for n, _ in stages]}"
         )
 
@@ -110,9 +113,10 @@ def schema_extension(*, after: str = None, before: str = None,
 
     The function name becomes the stage name. This is how __federated__,
     __agent__, __discriminator__, and any future ClassVar-driven feature
-    plugs in -- zero ProtoModel modifications needed.
-    """
+    plugs in -- zero ProtoModel modifications needed."""
+
     def decorator(func):
+        """Install the decorated stage and preserve its callable identity."""
         register_stage(func.__name__, func, after=after, before=before,
                        pipeline=pipeline)
         return func
@@ -127,8 +131,7 @@ def run_pipeline(cls, pipeline: str = 'default') -> dict:
 
     Args:
         cls: The model class to generate schema for.
-        pipeline: Pipeline name (default: 'default').
-    """
+        pipeline: Pipeline name (default: 'default')."""
     stages = _pipelines.get(pipeline)
     if not stages:
         raise RuntimeError(
@@ -156,8 +159,7 @@ def clear_pipeline(pipeline: str = None):
     """Clear pipeline stages. For testing only.
 
     Args:
-        pipeline: Specific pipeline to clear, or None to clear all.
-    """
+        pipeline: Specific pipeline to clear, or None to clear all."""
     if pipeline is None:
         for stages in _pipelines.values():
             stages.clear()
@@ -181,8 +183,7 @@ def base(cls) -> dict:
     Pydantic's model_json_schema() serializes Ref[T] as {"type": "integer"}
     because the core schema uses int serialization. We patch those back to
     {"type": "$ref", "$ref": "#/$defs/{TargetName}"} so the frontend can
-    resolve them as rich child components.
-    """
+    resolve them as rich child components."""
     schema = cls.model_json_schema(ref_template="#/$defs/{model}")
     if 'properties' in schema:
         for field_name, field_info in cls.model_fields.items():
@@ -215,7 +216,7 @@ def methods(cls, s: dict) -> dict:
 
 
 def defs(cls, s: dict) -> dict:
-    """Collect referenced models and build $defs with schemas, methods, and $id."""
+    """Build $defs with referenced schemas, methods and identifiers."""
     referenced_models = collect_all_referenced_models(cls)
     if not referenced_models:
         return s
@@ -227,7 +228,8 @@ def defs(cls, s: dict) -> dict:
         ref_schema = model.referenced_json_schema()
         ref_methods = model.__n3tx_methods_json_signature__()
         defs_from_ref = ref_schema.pop('$defs', {})
-        s['$defs'] = {**defs_from_ref, **s['$defs']} if defs_from_ref else s['$defs']
+        if defs_from_ref:
+            s['$defs'] = {**defs_from_ref, **s['$defs']}
 
         if 'properties' in ref_schema:
             s['$defs'][model.__name__] = ref_schema
@@ -239,20 +241,34 @@ def defs(cls, s: dict) -> dict:
 
     for model in referenced_models:
         if model.__name__ in s['$defs']:
-            s['$defs'][model.__name__]['$id'] = f"{config.API_URL}/{model.__name__}"
+            s['$defs'][model.__name__]['$id'] = (
+                f"{config.API_URL}/{model.__name__}"
+            )
 
     return s
 
 
 def access(cls, s: dict) -> dict:
     """Serialize ABAC rules into schema (top-level + $defs)."""
+    from n3tx_core.authorize import DefaultResolver
     from n3tx_core.authorize.schema import access_schema
-    s['access'] = access_schema(cls)
 
+    def apply(model, schema):
+        """Fill only method defaults absent from the model's access map."""
+        rules = schema['access'] = access_schema(model)
+        if '*' in rules:
+            return
+        for name, method in schema.get('methods', {}).items():
+            if 'access' not in method and name not in rules:
+                rule = DefaultResolver().resolve_rule(model, name)
+                method['access'] = rule.to_dict()
+
+    # 0. Methods are fresh schema entries, not shared endpoint metadata.
+    apply(cls, s)
     if '$defs' in s:
         for model in collect_all_referenced_models(cls):
             if model.__name__ in s['$defs']:
-                s['$defs'][model.__name__]['access'] = access_schema(model)
+                apply(model, s['$defs'][model.__name__])
     return s
 
 
@@ -260,8 +276,7 @@ def ui(cls, s: dict) -> dict:
     """Inject field-level UI hints: auto-hide and protected fields.
 
     Handles both top-level and $defs. __ui__ class config is handled by
-    ViewableMixin's schema extension (n3tx-ui).
-    """
+    ViewableMixin's schema extension (n3tx-ui)."""
     from n3tx_core.models.proto_model import _apply_field_exclusion
 
     # Field exclusion + protected fields (top-level)
@@ -270,7 +285,8 @@ def ui(cls, s: dict) -> dict:
     if protected and 'properties' in s:
         for field_name in protected:
             if field_name in s['properties']:
-                s['properties'][field_name].setdefault('ui', {})['protected'] = True
+                field_ui = s['properties'][field_name].setdefault('ui', {})
+                field_ui['protected'] = True
 
     # $defs: field exclusion + protected fields
     if '$defs' in s:
@@ -285,7 +301,8 @@ def ui(cls, s: dict) -> dict:
                 def_props = s['$defs'][model.__name__].get('properties', {})
                 for field_name in ref_protected:
                     if field_name in def_props:
-                        def_props[field_name].setdefault('ui', {})['protected'] = True
+                        field_ui = def_props[field_name].setdefault('ui', {})
+                        field_ui['protected'] = True
     return s
 
 
@@ -306,3 +323,7 @@ register_stage('defs', defs)
 register_stage('access', access)
 register_stage('ui', ui)
 register_stage('metadata', metadata)
+
+
+# Changelog
+# - 2026-12-23: Serialize missing action defaults without copying model rules.

@@ -44,8 +44,8 @@ abstract methods and cannot be instantiated.
 
 ## Canonical TTX history and Notes
 
-Register `n3tx_threads.TTX` for explicit history storage. For automatic selection,
-typed Thread/Message views and NoteMixin see the [threads package](../packages/n3tx-threads/README.md).
+Register `n3tx_threads.TTX` for execution history. For independent Thread,
+Message and Note storage see the [threads package](../packages/n3tx-threads/README.md).
 
 ## Agents
 
@@ -77,3 +77,6 @@ an HTTP action with a specific status.
 ## Configuration
 
 [Environment variables and defaults](OPERATIONS.md#configuration).
+
+<!-- Changelog
+- 2026-12-23: Point to separate messaging and note models. -->

@@ -1,7 +1,10 @@
-"""File — scoped metadata for bytes held by a process-wide FileStore.
+"""File — scoped attachment metadata, backed by a registered FileStore.
 
 Upload accepts a saved parent. Its current read and update rules govern
-members, scoped pages, references and bytes. Local paths stay in Python."""
+members, scoped pages, references and bytes. Local paths stay in Python.
+configure_file_store(store) sets the process store; get_file_store() reads it.
+Register File with the app to mount the byte routes. Resolve metadata with
+await File.resolve(ref, user=caller) before requesting local access."""
 
 from __future__ import annotations
 
@@ -83,17 +86,13 @@ class File(ScopedMixin, ActorModel):
     @classmethod
     def handler_crud(cls, tx: TX):
         """Keep direct Matrix calls within the same bounds as HTTP."""
-        # 0. Raw TX has neither HTTP caller injection nor list filtering.
+        # 0. Files treat even internal calls without a caller as anonymous.
         if tx.meta.get("user") is None:
             tx.meta["user"] = {}
-        action = tx.name.lower()
-        if action == "list":
-            tx.meta["sql_filter"] = _resolver.sql_filter_for(
-                AccessContext(tx.meta["user"], "list", cls)
-            )
         # 1. Actor updates bypass the generated HTTP protected-field strip.
-        if action == "update" and cls.__protected_fields__.intersection(
-            tx.data or {}
+        if (
+            tx.name.lower() == "update"
+            and cls.__protected_fields__.intersection(tx.data or {})
         ):
             return tx.error("Protected file metadata", code=403)
         return super().handler_crud(tx)
@@ -155,3 +154,4 @@ class File(ScopedMixin, ActorModel):
 # Changelog
 # - 2026-12-13: Bind file permissions to a saved scope and keep paths local.
 #   Apply list, caller and protected-field constraints to raw actor CRUD.
+# - 2026-12-23: Use ActorModel's caller-bound LIST authorization.
