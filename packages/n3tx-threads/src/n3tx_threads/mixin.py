@@ -1,11 +1,11 @@
-"""ThreadedMixin — explicit receiver and owner-scoped root-list actions.
+"""ThreadedMixin — receiver and inbox actions for a local User actor.
 
-API: MESSAGE receives text at a host; THREADS lists its conversation roots.
-Compose before a host ActorModel, such as public User. Native ingress supplies
-named user; actions require a positive existing local caller ID.
-No flags, inbox handler, send override, registration or policy widening is
-installed. Only receiving creates the opposite owner-local conversation view;
-it never sends onward. Storage/cache writes are not a shared transaction."""
+MESSAGE(desc, uuid="", timestamp=0, user=None) stores one inbound message
+without forwarding and returns the receiver's Thread dictionary.
+THREADS(user=None) returns that owner's active root dictionaries, newest first.
+Compose before User and register User, Thread and Message. Ingress must
+authenticate and authorize callers; attachment and preview writes are separate.
+Example: roots = receiver.THREADS(user=trusted_caller)"""
 
 from __future__ import annotations
 
@@ -16,27 +16,18 @@ from n3tx_core.utils.erroring import MethodError
 
 from .message import Message
 from .thread import Thread
-from .ttx import TTX, _caller
+from .ttx import _caller
 
 
 class ThreadedMixin:
-    """Receiver-only MESSAGE and owner-scoped THREADS for a local User host.
-
-    API: MESSAGE(desc, uuid, timestamp, user) -> dict; THREADS(user) -> list.
-    Boundary: host receipt does not send onward. Native Actor.send remains the
-    transport; owned-root TTX.MESSAGE is the separate sending action. No REPLY,
-    _receive_message helper or automatic conversation capture is introduced.
-    Integration: compose before User's ActorModel base and register local users
-    storage/actor plus canonical TTX. Ingress owns role policy; these actions
-    also enforce local caller/host identity. Existing Note access is unchanged.
-    Direct Python calls need the same explicit trusted user dictionary."""
+    """Check caller and host identity before receiving or listing DMs."""
 
     @expose_route("/message", methods=["POST"])
     def MESSAGE(
         self, desc: str, uuid: str = "", timestamp: float = 0,
         user: dict | None = None,
     ) -> dict[str, object]:
-        """Receive once and return the receiver root's canonical response dict.
+        """Receive once and return the receiver's Thread response.
 
         uuid/time are forwarded from wire data by the sending action. Native
         user injection is mandatory authority, never an action-body identity.
@@ -57,36 +48,27 @@ class ThreadedMixin:
             raise MethodError(
                 "Message time must be finite and nonnegative", 422,
             )
-        owner = f"users/{self.id}"
         fields = {"uuid": uuid} if uuid else {}
         message = Message(
-            source=author, target=owner, desc=desc,
+            source=author, target=f"users/{self.id}", desc=desc,
             timestamp=timestamp, **fields,
         )
-        # 1. Prefer the active receiver root before checking the archive.
-        where = {"source": author, "target": owner, "user_owner": self.id}
-        roots = Thread.list(where=where, limit=1)["data"] or Thread.list(
-            where=where, archived=True, limit=1,
-        )["data"]
-        root = roots[0] if roots else Thread.create(Thread(
-            source=author, target=owner, user_owner=self.id,
-        ))
-        # 2. ATTACH reopens the root and marks inbound content unread, no send.
+        # 1. Only attachment reopens the receiver root and marks it unread.
+        root = Thread._pair(self.id, author)
         root.ATTACH(message)
-        saved = TTX.get(root.id) or TTX.get(root.id, archived=True)
-        return saved.model_response()
+        return Thread._stored(root.id).model_response()
 
     @expose_route("/threads", methods=["POST"])
     def THREADS(self, user: dict | None = None) -> list[dict[str, object]]:
-        """Return explicit canonical root response dicts, never typed models.
+        """Return native Thread response dictionaries.
 
-        Native ingress injects user. Owner, host target and Thread kind are
+        Native ingress injects user. Owner and host target are
         filtered in SQL; archived rows stay hidden. Results are unbounded."""
         # 0. A caller cannot use another User host as a conversation index.
         users, owner_id, owner = _caller(user)
         if not isinstance(self, users) or self.id != owner_id:
             raise MethodError("User ownership is required", 403)
-        # 1. Native selection precedes explicit canonical serialization.
+        # 1. Native selection precedes response serialization.
         roots = Thread.list(
             where={"target": owner, "user_owner": owner_id},
             order_desc="timestamp",
@@ -100,3 +82,5 @@ class ThreadedMixin:
 #   preserve wire UUID/time and delegate cache/unread state to internal ATTACH.
 # - 2026-11-10: Parameterize dict returns for native object schema discovery.
 # - 2026-11-10: Declare lowercase receiver/list action contracts as stubs.
+# - 2026-12-23: Delegate receiver pair selection to Thread.
+# - 2026-12-23: Return saved Thread identities from User actions.

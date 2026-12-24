@@ -1,9 +1,8 @@
-"""Protect trusted TTX history decoding without running an agent or provider.
+"""test_ttx_history — verify SDK replay and identity through Agent history.
 
-Canonical SQLite rows carry complete SDK messages, not presentation summaries.
-The caller owns authorization and business-scope binding before decoding; these
-tests cover replay fidelity, root policy and corrupt evidence without providers.
-User DM content remains separate from explicitly declared agent roots."""
+history_db(tmp_path, monkeypatch) registers disposable TTX and Thread rows.
+Run pytest -q -k ttx_history in the agent suite. Synthetic SDK messages must
+round-trip in insertion order; no provider or live database is used."""
 
 from queue import Empty
 
@@ -17,6 +16,7 @@ from pydantic_ai.messages import (
 from n3tx_actors import Actor, Matrix, TX
 from n3tx_agents.agent import Agent
 from n3tx_agents.history import HISTORY_CODEC
+from n3tx_agents.threaded_mixin import _ttx_execution
 from n3tx_core.models import proto_dump
 from n3tx_core.models.proto_model import ProtoModel
 from n3tx_core.models.ref import public_id_url
@@ -27,7 +27,7 @@ from n3tx_threads import Thread, TTX
 
 @pytest.fixture
 def history_db(tmp_path, monkeypatch):
-    """Register only TTX and restore storage, lifecycle state and caches."""
+    """Register separate tables and restore storage, lifecycle and caches."""
     # 0. Existing agent conftest isolates actors; no Matrix is needed here.
     registries = (
         registered_models, ProtoModel._schema_cache,
@@ -36,12 +36,14 @@ def history_db(tmp_path, monkeypatch):
     snapshots = [dict(registry) for registry in registries]
     Actor.root(Matrix())
     monkeypatch.setattr(TTX, "storage", None)
+    monkeypatch.setattr(Thread, "storage", None)
     monkeypatch.setattr(TTX, "_subscribers", [])
     storage = SQLiteStorage(
         database=str(tmp_path / "ttx-history.sqlite3"), pool_size=1,
     )
     try:
         register_model(TTX, storage=storage)
+        register_model(Thread, storage=storage)
         yield
     finally:
         # 1. Close disposable handles before restoring shared native bindings.
@@ -138,6 +140,17 @@ def test_history_policy_reloads_owner_and_excludes_user_dms(history_db):
     other = {"user_id": 2, "role": "staff"}
     target = Actor(addr="synthetic-agent")
     owner = Agent.create_history(target, user=user)
+    dm = Thread.create(Thread(source="users/2", target="users/1"))
+    assert dm.id == owner.id
+    with pytest.raises(ValueError):
+        Agent.authorize_history(dm, user=admin)
+    with pytest.raises(ValueError):
+        Agent.chat_history(dm)
+    with pytest.raises(ValueError):
+        with _ttx_execution(dm):
+            pytest.fail("Bound a DM as an execution frame")
+    with pytest.raises(ValueError):
+        Agent.get_history(public_id_url(dm.id, target_cls=Thread), user=admin)
     reference = public_id_url(owner.id, target_cls=TTX)
     assert owner.data == {"scope": None}
     assert owner.meta["agent_history"] is True
@@ -157,10 +170,11 @@ def test_history_policy_reloads_owner_and_excludes_user_dms(history_db):
     )
     with pytest.raises(ValueError):
         Agent.get_history(reference, user=admin)
-    # 2. Admin agent-history access never upgrades an ordinary User DM root.
-    dm = Thread.create(Thread(source="users/2", target="users/1"))
+    # 2. Admin history access never upgrades unmarked base records.
+    unmarked = TTX.create(_entry({}, codec=None))
     with pytest.raises(ValueError, match="not an agent history root"):
-        Agent.get_history(public_id_url(dm.id, target_cls=TTX), user=admin)
+        ref = public_id_url(unmarked.id, target_cls=TTX)
+        Agent.get_history(ref, user=admin)
 
 
 def test_malformed_codec_payload_raises_without_repair(history_db):
@@ -186,3 +200,4 @@ def test_malformed_codec_payload_raises_without_repair(history_db):
 #   saved/archive owner checks and corrupt evidence without provider execution.
 # - 2026-11-12: Use canonical codec policy, retain archived SDK evidence and
 #   consolidate fresh owner/admin, nullable-scope and User DM isolation checks.
+# - 2026-12-23: Exercise colliding Thread and TTX IDs at execution boundaries.

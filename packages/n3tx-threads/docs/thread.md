@@ -1,207 +1,176 @@
 # TTX storage and model notes
 
-Register `n3tx_threads.TTX` once. Use `Thread` and `Message` for
-[User conversations](#explicit-local-messaging-actions) or add
-[NoteMixin](#notes-and-caller-propagation) to a host model. Each typed class
-reads and writes the same `ttx` table and returns `/TTX/<id>` identities.
+Register `TTX` for execution, `Thread` and `Message` for
+[User conversations](#explicit-local-messaging-actions), and `Note` for
+[NoteMixin](#notes-and-caller-propagation) hosts. All four models use native
+storage. A numeric ID is meaningful only together with its model.
+
+## Operation decisions
+
+`POST /TTX/{id}/authorize` and `POST /TTX/{id}/dismiss` are denied by
+default. Set `TTX.__access__["AUTHORIZE"]` and `TTX.__access__["DISMISS"]`
+before registration only for trusted operation roots. Keep the wildcard deny.
+Generic writes to roots, metadata and proposals must remain disabled.
+
+The caller must own and originate the active base TTX. A registered
+`table/id` target opts in by naming its reviewable operations:
+
+```python
+# On the local Event actor registered with Matrix and the model registry.
+__review_operations__ = {"plan"}
+```
+
+`meta.review` must contain `state: "ready"`. Other keys **inside** the
+decision are opaque to TTX. Only native TX transport keys (`req`, `seq`,
+`stream`, `stream_end`, `error`) may accompany `review` in stored metadata.
+Mixed-purpose roots are ineligible. Each transition compares the entire
+metadata snapshot, including transport values, before replacing the decision.
+`await root.AUTHORIZE(edits, user)` takes the operation's corrections
+(default `{}`). `await root.DISMISS(user)` passes `edits=None`. TTX sends
+one local Matrix `REVIEW` to the originating actor, with the trusted
+caller in `tx.meta["user"]`. From `n3tx_threads.ttx` read the active binding
+with `binding = current_review.get()`. Require `binding and binding[0] is tx`
+in the receiver, not just a source address. Do not mutate the request.
+
+1. `REVIEW` receives `operation`, `review` and `edits`. The origin checks
+   permissions and validates the complete operation before claiming it.
+   Reject with a TX error to leave the decision ready.
+2. Send a complete snapshot using `SET_REVIEW`. The SQLite comparison
+   includes identity, owner, active state and previous decision. Wait for
+   acknowledgement before any effects. Use `dismissed` for dismissal only.
+
+   ```python
+   reply = await matrix.request(TX(
+       "SET_REVIEW", tx.target, tx.source,
+       {**data["review"], "state": "applying"},
+       {"user": tx.meta["user"], "review": tx.uuid},
+   ))
+   ```
+
+3. Only the claiming dispatch may replace `applying` with another
+   `applying` snapshot or a terminal `applied` or `partial` outcome.
+   The origin owns execution order, recovery details and error reporting.
+   Stop on a failed write. Return `{}` after confirmed settlement, or a
+   `partial` snapshot if the final write failed. A lost acknowledgement
+   can leave `applying`. Never replay an in-flight or terminal decision.
+
+A history read, archive operation or ordinary conversation never approves work.
 
 ## Representation and persistence
 
-| Canonical field | Contract |
-|---|---|
-| `uuid`, `name`, `source`, `target` | Required strings; UUID is not a deduplication key; addresses are not caller authority |
-| `timestamp` | Required finite float; event time, not insertion order |
-| `kind` | Strict string, default `""` for base TTX; subclass class name for typed content |
-| `data`, `meta` | JSON-object dictionaries, default `{}` |
-| `user_owner` | Strict positive integer or `None`; explicit attribution |
-| `archived` | Boolean, default `False` |
-| `status` | `"READ"` (default), `"UNREAD"` or `"ASK"` |
-| `id`, `image` | Inherited native fields |
+| Model | Table | Public identity | Content |
+|---|---|---|---|
+| TTX | `ttx` | `/TTX/1` | Execution data and metadata |
+| Thread | `threads` | `/Thread/1` | `latest` JSON object or null |
+| Message | `messages` | `/Message/1` | Strict nonblank `desc` |
+| Note | `notes` | `/Note/1` | Strict nonblank `desc` |
 
-Typed constructors supply UUID and time when omitted. `Note` (`name="NOTE"`)
-and `Message` (`name="MESSAGE"`) require a nonblank string `desc` and preserve
-its whitespace. `Thread` (`name="THREAD"`) embeds a snapshot in
-`latest: TTX | None = None`. Migrate stored kinds before renaming classes.
+Each inherits from the same private, unregistered envelope, not from
+another table's model. Shared fields are `id`, `image`, `uuid`, `timestamp`,
+`name`, `source`,
+`target`, `kind`, `data`, `meta`, `user_owner`, `archived` and `status`.
+TTX requires a UUID and finite time; the other models supply both when absent.
+`kind` defaults to `""` on TTX and the class name on each sibling. It is
+not a lookup key. Sibling operation names default to uppercase class names.
+`user_owner` is a positive integer or null. `status` defaults to `READ` and
+also accepts `UNREAD` or `ASK`. `data` and `meta` are JSON objects; `data`
+holds extra payload only. Text is not trimmed or parsed as JSON.
 
-| Python interface | Result |
-|---|---|
-| `TTX.from_tx(tx: TX, *, user_owner=None, archived=False, status="READ") -> TTX` | Detached unsaved record; `tx.data` must be a JSON object |
-| `record.tx() -> TX` | Seven-field transport copy; kind is in `meta.kind` |
-| `record.ttx(*, user_owner=None) -> TTX` | Canonical copy preserving ID/image/state; `None` retains existing owner |
-| `record.value` | Validated known typed kind, or detached raw `data` for unknown kinds |
-| `record.model_response(**kwargs) -> dict` | Canonical TTX identity and packed content, including for typed records |
-
-Packing overlays declared fields on raw `data`. Decoding extracts only those
-fields, so a raw `id` or `source` cannot overwrite the envelope. Canonical
-`meta` omits `kind`; conflicting wire and stored kinds fail validation.
-
-```text
-Typed Note            Canonical TTX             Transport TX
-desc = "Hello"  ────> data.desc = "Hello" ────> data.desc = "Hello"
-kind = "Note"   ────> kind = "Note"       ────> meta.kind = "Note"
-user_owner = 7  ────> user_owner = 7            (local only)
-```
-
-`archived`, `status` and `user_owner` stay local. Conversion leaves JSON text
-and references untouched; custom nested model constructors can still do I/O.
-
-Put extra content in `data`. Only string `$id` and `$schema` extras pass
-top-level validation. `model_dump()` can retain them, but storage drops them
-and `model_response()` rebuilds them. Use field names for typed round trips:
-aliases are unsupported and excluded fields must reconstruct from defaults.
+Before switching from packed history, stop writers and migrate offline.
+Preserve IDs, timestamps, UUIDs, ownership, archive state, metadata and
+unknown payload. Move declared text and preview fields out of `data` and
+rewrite local DM targets, including snapshot targets. Leave execution and
+opaque history in `ttx`. Registration does not convert rows, repair stale
+URLs or provide a second read path.
 
 ### Storage operations
 
-Here `Model` is TTX or a concrete typed subclass.
+Use [native CRUD](../../../docs/MODELS.md#storablemixin) on the concrete
+class. Python CRUD is trusted and bypasses HTTP policy. Each class starts
+with `{"*": NEVER}`. Restrict internal TX dispatch to trusted sources;
+missing caller metadata can bypass generic ActorModel policy. Neither the
+`source` address nor the UUID is proof of authority or delivery.
 
-| Signature | Contract |
-|---|---|
-| `Model.create(data: TTX) -> TTX` | Typed create requires an exact-class unsaved instance (`id=0`); canonical create requires `.ttx()` for typed input |
-| `Model.get(id, as_dict=False, populate=None, *, archived=False)` | Instance or `None`; typed reads require exact kind; `as_dict=True` returns canonical storage data with decoded archive boolean |
-| `Model.list(sql_filter=None, limit=None, offset=None, populate=None, ids=None, *, order_asc=None, order_desc=None, where=None, archived=False)` | List or paginated `{data, meta}`; typed rows are decoded after SQL kind filtering |
-| `Model.update(id, patch)` / `record.update(patch)` | Reload, merge and validate; supplied values replace rather than deep-merge; returns written row or `None` |
-| `Model.delete(id)` | Delete exact typed kind or canonical row; returns `None` |
-| `record.save() -> TTX` | Create draft or update saved row; typed save rejects deleted rows and kind changes |
-| `record.threads() -> list[TTX]` | Active direct outgoing rows with `source="ttx/<id>"` |
-| `record.history() -> list[TTX]` | Active direct incoming rows with `target="ttx/<id>"` |
+`get` and `list` select one archive state. `archived=False` (default) selects
+active rows. `archived=True` selects archived rows only. A top-level boolean
+`where.archived` can replace the active LIST default. With `archived=True`,
+extra filters can only narrow the archive. Predicates apply before counts
+and pagination. Mutations and pair lookup include archived rows.
 
-`get` and `list` select **one archive state**. Pass a boolean: `False`
-(default) selects active rows, `True` selects archived rows only. For example,
-`Thread.list(archived=True, where={"user_owner": 7}, limit=10)` pages through
-archived Thread rows for owner 7.
-
-An exact top-level boolean `where.archived` can replace the active LIST
-default. With `archived=True`, additional filters can only narrow the archive.
-Archive, kind and trusted SQL filters apply before counts and paging.
-Mutations and DM reopen look in the archive after an active miss. An update
-returns the written row even when it remains archived.
-
-```text
-LIST archive selection before paging
-  ├─ archived=True -> archived rows AND where
-  │                    └─ where={"archived": False} -> no rows
-  └─ archived=False (default)
-       ├─ where={"archived": True}            -> archived rows
-       ├─ where={"$or": [{"archived": True}]} -> no rows (active AND archived)
-       └─ no where                            -> active rows
+```python
+page = Thread.list(archived=True, where={"user_owner": 7}, limit=10)
+first = page["data"][0] if page["data"] else None
 ```
 
-Filter and order by canonical fields. Packed content and typed `populate`
-are unsupported for these queries. `threads()` and `history()` require an
-active saved parent and return all direct matches without ordering.
-
-```text
-                         saved active row 40
-                                 │
-                history()        │       threads()
-              target=ttx/40      │      source=ttx/40
-users/1 ─────── row 41 ───────> ttx/40 ───── row 42 ─────> tickets/7
-                                 ↑
-users/2 ─────── row 43 ──────────┘
-```
-
-Here `history()` returns rows 41 and 43; `threads()` returns row 42.
-The names describe link direction, not a `Thread` kind filter.
-
-**Authorization and writes:** native Python storage/projection/attachment
-helpers are trusted; callers authorize access and remove secrets before
-persistence. TTX declares `{"*": NEVER}` for configured ingress; raw
-Matrix LIST requires an upstream policy filter. Do not expose generic TTX
-collection tools. Kind checks and writes are not atomic; deletes do not cascade.
-Agent history has its own [root policy](../../n3tx-agents/docs/ttx-history.md#one-storage-and-policy-owner),
-which grants no access to User DMs.
+On a saved active TTX, `history()` selects active TTX rows targeting its
+`ttx/id`; `threads()` selects active TTX rows sourced there. Neither follows
+DM links. `root.ATTACH(entry)` on TTX clones only another base TTX. It keeps
+UUID, time and status, targets the saved root, takes its owner, clears the
+archive flag and removes `meta.user`. Agent history has its own
+[root policy](../../n3tx-agents/docs/ttx-history.md#one-storage-and-policy-owner).
 
 ## Native TX sending
 
-`await record.send(tx: TX) -> None` sends a detached envelope to `tx.target`
-with logical source `ttx/<saved-id>`. UUID, timestamp, content and metadata
-survive; the caller's TX is unchanged. Active or archived saved rows qualify.
+`Model.from_tx(tx, *, user_owner=None, archived=False, status="READ")`
+creates a detached draft from a JSON-object TX. `record.tx()` returns a
+detached transport copy. Only on the wire do declared content fields appear
+in `data` and `kind` in `meta`. Conflicting kind declarations are invalid.
+`user_owner`, `archived` and `status` stay local.
 
-Keep the instance under its concrete class, with class address `ttx`, no
-routing children and the same Matrix parent as registered TTX. Invalid trees
-and unsaved or deleted rows fail before dispatch. Class calls use inherited
-Actor routing. Interceptors may transform the copy. Sending alone adds no
-storage, caller authority, execution capture or delivery receipt.
+`await record.send(tx)` sends a detached envelope from the saved `table/id`.
+Active and archived records qualify. Keep the record under its registered
+class, with no routing children and the class under Matrix. Invalid trees
+and missing records fail before dispatch. Class calls use inherited routing.
+Interceptors can change the copy. Sending alone adds no storage or receipt.
 
 ## Explicit local messaging actions
 
-Place `n3tx_threads.ThreadedMixin` before the User's ActorModel base. Register
-User as `users` and TTX with both storage and Matrix. Authenticate callers and
-admit the named actions at ingress. Direct HTTP falls back to model policy:
-TTX's stock `{"*": NEVER}` denies its actions without explicit grants.
-Keep generic CRUD closed. The actions also check local identities.
+Compose `n3tx_threads.ThreadedMixin` before User's ActorModel. Register User
+as `users`, plus Thread and Message, with storage and Matrix. Configure the
+`OPEN_THREAD`, `MESSAGE` and `MARK_READ` rules on `Thread.__access__`
+before registration. Each defaults to the model's `NEVER` wildcard.
+The Thread actions independently verify saved owner,
+target and distinct local peer. Responses are native Thread dictionaries.
 
-| Owner and Python signature | POST suffix | Result |
-|---|---|---|
-| `TTX.OPEN_THREAD(peer: str, user=None)` | `/TTX/open_thread` | Canonical root dict |
-| `root.MESSAGE(desc: str, user=None)` (async) | `/TTX/{id}/message` | Sender root dict |
-| `root.MARK_READ(user=None)` | `/TTX/{id}/mark_read` | Updated root dict |
-| `user_record.MESSAGE(desc: str, uuid="", timestamp=0, user=None)` | `/User/{id}/message` | Receiver root dict |
-| `user_record.THREADS(user=None)` | `/User/{id}/threads` | `list[dict[str, object]]` |
-| `root.ATTACH(entry: TTX) -> TTX` | Internal only | Saved canonical clone |
+| Action | POST path |
+|---|---|
+| `Thread.OPEN_THREAD(peer, user=None)` | `/Thread/open_thread` |
+| `await root.MESSAGE(desc, user=None)` | `/Thread/{id}/message` |
+| `root.MARK_READ(user=None)` | `/Thread/{id}/mark_read` |
+| `recipient.MESSAGE(desc, uuid="", timestamp=0, user=None)` | `/User/{id}/message` |
+| `recipient.THREADS(user=None)` | `/User/{id}/threads` |
 
-Paths use the public class names `User` and `TTX`; table routes use `/users`
-and `/ttx`. Public actions return canonical `model_response()` dictionaries.
-For Matrix, target the class and put the instance ID in `data.id`. Supply the
-caller via trusted metadata. After admission, send as the thread owner:
+Table routes use `/threads` and `/users`. Matrix targets the class with
+`data.id` for member actions. Only trusted metadata supplies the caller.
 
 ```text
-POST /TTX/open_thread       {"peer":"users/2"}
-POST /TTX/<returned-id>/message  {"desc":"Hello"}
-POST /TTX/<returned-id>/mark_read {}
+OPEN_THREAD(peer="users/2") → reuse active, reopen archived or create
+Sender Thread 10: users/2 → users/1, user_owner=1
+  │  Message: users/1 → threads/10 (READ, root status unchanged)
+  ▼
+Matrix.send → users.MESSAGE(id=2, desc, uuid, timestamp)
+  ▼
+Receiver Thread 20: users/1 → users/2, user_owner=2
+     Message: users/1 → threads/20 (Message and root UNREAD, no echo)
 ```
 
-Each participant has a separate bidirectional view. For a message from
-User 1 to User 2, the two copies share a UUID and timestamp:
-
-```text
-Sender root 10: users/2 -> users/1, user_owner=1
-  │  save users/1 -> ttx/10  (Message READ, root status unchanged)
-  ↓
-Matrix.send -> target="users", name="MESSAGE", data.id=2
-  ↓
-Receiver root 20: users/1 -> users/2, user_owner=2
-     save users/1 -> ttx/20  (Message and root UNREAD, no echo)
-```
-
-1. `OPEN_THREAD` requires distinct existing local users. It reuses an active
-   pair, reopens an archived pair preserving read state, or creates a root.
-2. Root `MESSAGE` checks the saved owner ID, target and peer, saves the
-   sender's copy, then sends the recipient ID, text, UUID, time and detached
-   caller metadata to `users` through Matrix.
-3. User `MESSAGE` validates the saved receiver and sender. It finds the
-   receiver's active or archived root or creates one, then attaches without
-   forwarding. Direct HTTP accepts `{"desc":"Hello"}` alone: omitted `uuid`
-   defaults to `""` and generates a UUID; omitted `timestamp` stays **0**.
-   For forwarded messages, pass a nonblank UUID and a finite nonnegative time.
-4. `MARK_READ` repeats the ownership checks and marks only that root READ.
-   `THREADS` requires the caller's own User record and returns all active Thread
-   roots matching owner and target, newest root timestamp first.
+`MARK_READ` acknowledges only the caller's root. `THREADS` lists the
+caller's active roots newest root timestamp first. Direct User receipt
+generates a UUID when omitted and retains the default timestamp zero.
+Forwarded messages preserve both UUID and finite nonnegative event time.
 
 ### Attachment and latest snapshots
 
-`ATTACH` reloads a saved parent and clones the entry, including a Thread,
-without copying descendants. The clone keeps UUID and time, gets a fresh ID,
-target `ttx/<parent-id>`, the parent's owner and `archived=False`, and drops
-`meta.user`. The input stays unchanged.
-
-```text
-ATTACH -> save clone
-  ├─ other parent -> preserve parent state and child status
-  └─ Thread parent -> reopen
-       ├─ source != root.target -> clone UNREAD, root UNREAD
-       └─ source == root.target -> clone READ, preserve root status
-
-Thread preview after either direction
-  ├─ cloned Thread -> keep latest
-  └─ other kind    -> replace latest with an embedded snapshot of the clone
-```
-
-Child update/archive/delete refreshes only directly targeted Thread caches from
-active non-Thread children by descending timestamp (ties unspecified). No
-recursive propagation occurs. Pair creation, append/cache and send/receive are
-separate writes: duplicate roots, partial history and uncertain delivery are
-possible. A returned root is not a receipt; do not automatically retry sends.
+`Thread.ATTACH(message)` reloads the saved parent, clones the Message with
+the parent's owner and `target="threads/<id>"`, strips `meta.user`, saves
+the active copy and reopens the root. It returns the saved Message. The
+root's `latest` is detached JSON with top-level `desc`, not a foreign key.
+`Thread.history()` queries the active root's same-owner active Messages.
+Message edits, moves, archives and deletes repair affected roots from the
+newest active same-owner message by timestamp. Ties are unspecified.
+Direct creation is not delivery. Pair creation, append/cache and delivery
+are separate writes. Duplicate roots, partial history and uncertain delivery
+are possible. Do not automatically retry sends.
 
 ## Notes and caller propagation
 
@@ -214,30 +183,32 @@ class Email(NoteMixin, ActorModel):
     __storable__ = True
     subject: str
 
-# After host/TTX registration, inside an authorized application action:
+# After host/Note registration, inside an authorized application action:
 note = email.NOTE("Hello", user=caller)
 notes = email.NOTES(user=caller)
 ```
 
-| Signature | POST suffix | Contract |
-|---|---|---|
-| `NOTE(message: str, user=None) -> Note` | `/NOTE` on host instance | Fresh Note targeting `self.addr`; source `users/<caller-id>` or `anonymous` |
-| `NOTES(user=None) -> list[Note]` | `/NOTES` on host instance | Active exact-kind Notes targeting `self.addr`; unordered and unbounded |
-
-Authorize both actions at ingress and require a saved host if needed. The
-mixin uses the current address without reloading or checking the host. Raw TX
-skips direct HTTP's default action policy. Each Note gets a fresh UUID and
-time, with `user_owner` set to the injected caller ID or `None`.
+`POST /Email/{id}/NOTE` accepts `message` and returns a new Note targeting
+the host address. Its source is `users/<caller-id>` or `anonymous`, owner
+the injected ID or null. `POST /Email/{id}/NOTES` lists active Notes for
+that address, unordered and unbounded. Authorize both on the host. The mixin
+does not reload the host or add policy checks to trusted Python calls.
+Keep generic Note access closed.
 
 ## Schema registration
 
-Import registers a `ttx` schema stage after `metadata`. It describes
-`canonical_model`, `canonical_schema`, `kind_field`, `transport_kind` and
-`representation`, including matching existing named host `$defs`. Typed schemas
-carry kind constants; canonical `data` has no kind-specific schema validation.
-New kinds invalidate cached canonical/containing schemas.
+Each model supplies its own native fields, methods, identity and policies.
+There is no kind registry or projection stage. Register Thread and Message
+explicitly. [Factory selection](../../n3tx-core/docs/app-bootstrap.md#ttx-infrastructure-and-app-assistant-provisioning)
+adds Note for NoteMixin hosts and TTX for execution independently.
 
-Native stages still own fields, methods and references. The extension adds no
-storage, HTTP aliases, browser dispatch or recursive schema-reference repair.
-Runtime `.value` performs typed validation; aliases and complex recursive schema
-closure remain unsupported.
+<!-- Changelog
+- 2026-12-17: Document native atomic proposals and typed provisional links.
+- 2026-12-17: Document opt-in AUTHORIZE and DISMISS on operation roots.
+- 2026-12-23: Document addressed review decisions and partial receipts.
+- 2026-12-23: Describe Thread ownership behind canonical DM actions.
+- 2026-12-23: Describe independent model tables, actions and DM snapshots.
+- 2026-12-23: Explain one origin dispatch and progress acknowledgements.
+- 2026-12-23: Configure action policy on independent receiving models.
+- 2026-12-24: Document opaque decisions and conditional transitions.
+- 2026-12-24: Specify the exclusive review envelope and metadata check. -->

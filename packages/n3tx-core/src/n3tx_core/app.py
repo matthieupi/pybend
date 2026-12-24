@@ -1,21 +1,15 @@
-"""
-N3TX application builder and factory.
+"""N3TXApp — assemble storage and routes through the ASGI factory.
 
-API: create_app assembles a builder; N3TXApp selects models, storage, routes and
-optional capabilities. Selected agents, capture or explicit NoteMixin hosts
-activate only canonical TTX infrastructure. Optional imports alone do not.
+The builder applies registrations; capabilities declare their dependencies.
 
-Provides three levels of bootstrapping:
+    create_app(models=None, storage=None, routing="direct", ...) → FastAPI
+    N3TXApp(...).static(directory) → builder
+    N3TXApp(...).model(model_class, storage=None).build() → FastAPI
 
-    Level 1 -- One-liner via create_app():
-        app = create_app(models=[Product, User], storage="sqlite:///app.db")
-
-    Level 2 -- Builder via N3TXApp:
-        pb = N3TXApp(storage="sqlite:///app.db")
-        pb.model(Product).model(User)
-        app = pb.build()
-
-    Level 3 -- Raw primitives (existing code in main.py, unchanged)."""
+Import capabilities before model declaration. Explicit table registrations
+override default storage. Building replaces the registry and may migrate
+storage or provision records. Configure policies before exposing routes.
+    app = create_app(models=[Product, User], storage="sqlite:///app.db")"""
 
 from types import MethodType
 from typing import List, Optional, Tuple, Type, Union
@@ -27,58 +21,12 @@ from n3tx_core.utils.registrar import (
 )
 from n3tx_core.utils.logging import setup_logging
 from n3tx_core.models.relationships import generate_relationship_models
+from n3tx_core.models.proto_model import _mixin_registry
 from n3tx_core.api.backend import FastAPIBackend
 from n3tx_core import config
 import n3tx_core.authorize as authorize
 
 _SSR_MODES = ('off', 'schema', 'bundle', 'full')
-
-
-def _uses_agents(model_classes: List[Type]) -> bool:
-    """Return True when selected models require native history infrastructure.
-
-    Agents, execution capture and explicit notes all persist through TTX.
-    Core detects selected capabilities structurally, never from optional-package
-    import state. Unrelated models do not activate history storage."""
-    # 0. Detect selected capabilities, not optional package import state.
-    for model_class in model_classes:
-        if (
-            getattr(model_class, '__agent__', False)
-            or getattr(model_class, '__thread_roots__', False)
-        ):
-            return True
-        if any(
-            (
-                getattr(base, '__module__', '') == 'n3tx_threads.note'
-                and base.__name__ == 'NoteMixin'
-            )
-            for base in model_class.__mro__
-        ):
-            return True
-    return False
-
-
-def _agent_infrastructure_models(
-    model_classes: List[Type], *, app_agent: bool = False,
-) -> List[Type]:
-    """Return infrastructure for selected agent/notes models or app assistant.
-
-    app_agent indicates explicit assistant configuration; optional-package
-    import state never activates infrastructure for an unrelated app."""
-    # 0. Scope infrastructure to this builder's selected capabilities.
-    if not (_uses_agents(model_classes) or app_agent):
-        return []
-
-    from n3tx_threads import TTX
-    # 1. Add only infrastructure not already explicitly registered.
-    return [
-        model for model in (TTX,)
-        if not any(
-            selected is model
-            or getattr(selected, '__tablename__', None) == model.__tablename__
-            for selected in model_classes
-        )
-    ]
 
 
 def _resolve_storage(storage) -> AbstractStorage:
@@ -226,7 +174,7 @@ class N3TXApp:
         if self._debug:
             config.configure(debug=True)
         self._ssr_mode = _resolve_ssr(ssr)
-        self._app_agent = app_agent
+        self._options = {} if app_agent is None else {"app_agent": app_agent}
         self._app_meta = app_meta or {}
         self._remotes = remotes if remotes is not None else config.REMOTES
 
@@ -282,12 +230,29 @@ class N3TXApp:
             preparations.append(prepare_model(
                 model_class, storage=effective_storage,
             ))
-        for model_class in _agent_infrastructure_models(
-            explicit_model_classes, app_agent=self._app_agent is not None,
-        ):
-            preparations.append(prepare_model(
-                model_class, storage=self._storage,
-            ))
+        # Registered flags and explicitly composed bases can coexist.
+        capabilities = dict.fromkeys(mixin for _, mixin, _ in _mixin_registry)
+        for model in explicit_model_classes:
+            capabilities.update(dict.fromkeys(model.__mro__))
+        tables = {result.tablename for result in preparations}
+        options = self._options.copy()
+        provisioners = []
+        for capability in capabilities:
+            if "__bootstrap__" not in vars(capability):
+                continue
+            dependencies, provision = capability.__bootstrap__(
+                explicit_model_classes, options,
+            )
+            for model in dependencies:
+                if model.__tablename__ not in tables:
+                    preparations.append(prepare_model(model, self._storage))
+                    tables.add(model.__tablename__)
+            if provision is not None:
+                provisioners.append(provision)
+        if options:
+            raise RuntimeError(
+                f"Import capabilities before configuring {', '.join(options)}"
+            )
         # 3. Generate and prepare field-declared relationship link models.
         #    Generation is deterministic; registration/table side effects are
         #    still centralized in apply_registration().
@@ -305,9 +270,8 @@ class N3TXApp:
         for result in preparations:
             apply_registration(result)
 
-        if self._app_agent:
-            from n3tx_agents.app_agent import provision_app_agent
-            provision_app_agent(self._app_agent, registered_models)
+        for provision in provisioners:
+            provision(registered_models)
         # 5. Create FastAPIBackend instance
         backend = FastAPIBackend(
             name=name,
@@ -505,3 +469,5 @@ def create_app(
 #   reopen exact validated targets without repairing existing schemas.
 #   Include selected __notes__ models in guarded history initialization.
 #   Remove Thread cutover checks and retain ordinary native registration.
+# - 2026-12-23: Select independent Note storage for NoteMixin hosts.
+# - 2026-12-24: Apply capability declarations without importing consumers.

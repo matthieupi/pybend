@@ -7,13 +7,20 @@ only the SQL result. See [enforcement by entrypoint](../../../docs/AUTHORIZATION
 ## Architecture
 
 ```text
-Direct method has explicit access= rule?
+Exposed method has explicit access= rule?
   ├─ yes → evaluate that rule
   └─ no, or generated CRUD → DefaultResolver (first match)
                               ├─ __access__[action]
                               ├─ __access__['*']
                               └─ AUTHENTICATED
 ```
+
+Direct HTTP and ActorModel use the exact case-sensitive method name, not
+the URL, on the receiving class. Inherited methods retain explicit rules.
+Schema consumers check `methods[name].access`, `access[name]`, then
+`access['*']`. Missing model fallbacks appear as authenticated method rules.
+The server checks instance policy against the loaded row before converting
+arguments or invoking the method.
 
 ## Interface
 
@@ -23,7 +30,7 @@ Direct method has explicit access= rule?
 |---|---|---|
 | `ANYONE` | True | `1=1` |
 | `NEVER` | False | `1=0` |
-| `AUTHENTICATED` | Nonempty user_id | `1=1`, including anonymous |
+| `AUTHENTICATED` | Nonempty user_id | `1=1` if authenticated, else `1=0` |
 | `OWNER` | Requires login; when a resource exists its owner must match | Owner-column filter; anonymous `1=0` |
 | `ROLE(*roles)` | Authenticated role in set | All/none |
 | `Where(**conditions)` | Resource conditions; true without resource | Bound predicate |
@@ -110,10 +117,11 @@ the merged model and persists supplied fields. A body field named `user` or
 | Method | Result |
 |---|---|
 | `resolve_rule(model_class, action)` | AccessRule |
-| `authorize(ctx)` | None or raises AccessDenied |
-| `sql_filter_for(ctx)` | `(WHERE, params)` or None |
+| `authorize(ctx, *, explicit=None)` | None or raises AccessDenied |
+| `sql_filter_for(ctx, *, restriction=None)` | `(WHERE, params)` or AccessDenied |
 
-`AuthorizationResolver` describes the same protocol. Factory-wide resolver
+`explicit` is a `DefaultResolver` option for decorator rules.
+`AuthorizationResolver` describes the base protocol. Factory-wide resolver
 injection is not available.
 
 ### Auth Functions
@@ -142,3 +150,14 @@ Custom rules subclass `AccessRule`, implementing `evaluate(ctx) -> bool`,
 
 Use the [entrypoint matrix](../../../docs/AUTHORIZATION.md#architecture) before
 exposing trusted Python operations, hydration or alternate transports.
+
+`DefaultResolver` requires policy SQL even when an extra server restriction
+is present. It delegates [predicate composition](storage.md#storablemixin-crud)
+to storage and raises `AccessDenied` for unsupported or unsafe predicates.
+Accept public input only via native `where`.
+
+## Changelog
+
+- 2026-12-23: Document mandatory default policy pushdown and extra SQL.
+- 2026-12-23: Describe shared method resolution and sparse schema fallback.
+- 2026-12-24: Separate policy denial from storage predicate composition.

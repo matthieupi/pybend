@@ -99,7 +99,10 @@ addresses from `Model.tools()` to opt in. Omit unused options rather than
 sending null. Actor HTTP's [argument parser](../../n3tx-actors/docs/network-adapters.md#networkapi)
 can reject the `data` union before dispatch; use direct HTTP or native TX.
 
-Authentication and AGENTIC admission are required. `GENERATE` does not issue
+HTTP and caller-bound Matrix resolve `__access__["GENERATE"]`, then `"*"`,
+then `AUTHENTICATED`. A deny-by-default model must opt in explicitly.
+Even with a public wildcard or a direct Python call, generation requires
+a caller ID and separate AGENTIC admission. `GENERATE` does not issue
 CREATE. The caller decides whether to persist the result in a separate action.
 
 ```text
@@ -136,3 +139,6 @@ Events are `{name, data, meta}`; `meta` contains `stream=True` and increasing
 Read `done.data.answer` as a string even for structured output. ActorModel
 wraps events in TX chunks and ends the transport after iteration. HTTP adds
 SSE framing. See [checkpoints and cancellation](ttx-history.md#sdk-evidence-and-capture).
+
+<!-- Changelog
+- 2026-12-23: Document model-specific GENERATE policy and caller checks. -->

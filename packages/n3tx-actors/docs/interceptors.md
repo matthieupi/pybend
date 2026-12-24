@@ -48,6 +48,18 @@ registers its own adapter, authentication interceptor and routes.
 
 Authenticate the connection first. Set `meta.user` from that identity and
 `meta.model_cls` from the selected target. Without model metadata
-`auth_interceptor` passes the TX through. Otherwise it computes LIST policy SQL
-and applies [boundary checks](actor-model.md#authorization-two-tiers-not-universal-enforcement).
-Denials return 401 for anonymous callers and 403 for authenticated callers.
+`auth_interceptor` passes the TX through. Otherwise LIST retains declared
+`read` or wildcard SQL and any earlier server restriction. Without a read
+rule it uses `list`. The [receiving actor](actor-model.md) independently
+checks `list`, including for anonymous `{}`.
+For exposed actions preserve the exact Python name. The interceptor checks
+class actions and defers instance actions until ActorModel loads the row,
+including for anonymous callers. The receiver checks both kinds before
+materializing arguments. NetworkAPI policy denials return 401 for anonymous
+callers and 403 for authenticated callers, including deferred action checks.
+Raw Matrix action denials return 403.
+
+## Changelog
+
+- 2026-12-23: Distinguish boundary read SQL from receiving LIST policy.
+- 2026-12-23: Clarify class and instance action authorization boundaries.

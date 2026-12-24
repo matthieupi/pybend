@@ -1,23 +1,29 @@
-"""Bridge generated FastAPI routes to actors through Matrix and TX.
+"""NetworkAPI — bridge generated FastAPI routes to Matrix via TX.
 
 API: NetworkAPI and create_api_routes provide schema, CRUD and action routes.
 Flow: HTTP identity and model metadata accompany adapter requests through the
 configured interceptors; list routes decode caller conditions into TX data.
 Integration: register the adapter with Matrix, attach the auth interceptor,
-and mount create_api_routes(api, registered_models) on the application."""
+and mount create_api_routes(api, registered_models) on the application.
+ActorModel receives raw HTTP arguments for conversion after authorization.
+Only middleware supplies identity. Use app.include_router(router) to serve
+JSON replies or SSE streams; never forward client-supplied TX metadata."""
 
 import json
 import logging
 from inspect import signature
-from typing import Any, Dict, Type
+from typing import Any, Dict, get_type_hints
 
 from fastapi import APIRouter, Body, HTTPException, Path, Query, Request
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel
 
 from n3tx_actors.tx import TX
 from n3tx_actors.api.network_adapter import NetworkAdapter
+from n3tx_actors.models.actor_model import ActorModel
 from n3tx_core.models.storable_mixin import StorableMixin
+from n3tx_core.utils.decorators import exposed_method_info
+from n3tx_core.utils.erroring import MethodError
+from n3tx_core.utils.materialize import materialize_http_arg
 
 logger = logging.getLogger('n3tx.network.api')
 
@@ -383,115 +389,86 @@ def _register_custom_routes(
     router, api_adapter, model_class, endpoint_base, tag,
 ):
     """Register @expose_route custom method routes."""
-    from inspect import signature as get_sig
-    from typing import get_type_hints
-
     addr = model_class.__tablename__
     for attr_name in dir(model_class):
-        attr = getattr(model_class, attr_name, None)
-        if not callable(attr) or not hasattr(attr, '__endpoint__'):
+        exposed = exposed_method_info(model_class, attr_name)
+        if exposed is None:
             continue
-
-        route_info = attr.__endpoint__
-        route = route_info['route']
-        methods = route_info['methods']
-
-        sig = get_sig(attr)
-        is_instance_method = 'self' in sig.parameters
-
-        if is_instance_method:
-            full_route = f"{endpoint_base}/{{id:int}}{route}"
-        else:
-            full_route = f"{endpoint_base}{route}"
-
-        is_stream = route_info.get('stream', False)
-        if is_stream:
-            _add_streaming_handler(
-                router, api_adapter, model_class, attr, attr_name,
-                full_route, methods, tag, is_instance_method, addr,
-            )
-        else:
+        suffix = '/{id:int}' if exposed.requires_instance else ''
+        for base in (endpoint_base, f'/{model_class.__name__}'):
             _add_custom_handler(
-                router, api_adapter, model_class, attr, attr_name,
-                full_route, methods, tag, is_instance_method, addr,
-            )
-
-        if is_instance_method:
-            class_route = f"/{model_class.__name__}/{{id:int}}{route}"
-        else:
-            class_route = f"/{model_class.__name__}{route}"
-        if is_stream:
-            _add_streaming_handler(
-                router, api_adapter, model_class, attr, attr_name,
-                class_route, methods, tag, is_instance_method, addr,
-            )
-        else:
-            _add_custom_handler(
-                router, api_adapter, model_class, attr, attr_name,
-                class_route, methods, tag, is_instance_method, addr,
+                router, api_adapter, model_class, exposed,
+                base + suffix + exposed.endpoint['route'], tag, addr,
             )
 
 
 def _add_custom_handler(
-    router, api_adapter, model_class, attr, attr_name,
-    full_route, methods, tag, is_instance_method, addr,
+    router, api_adapter, model_class, exposed, full_route, tag, addr,
 ):
-    """Create and register a single custom method handler."""
-    from inspect import signature as get_sig
-    from typing import get_type_hints
+    """Bind the target and action in a closure, not HTTP query parameters."""
+    sig = signature(exposed.bound)
+    deferred = issubclass(model_class, ActorModel)
+    stream = exposed.endpoint.get('stream', False)
+    prefix = 'stream' if stream else 'custom'
+    register = router.api_route(
+        full_route, methods=exposed.endpoint['methods'], tags=[tag],
+        name=f"{prefix}_{addr}_{exposed.name}",
+    )
 
-    sig = get_sig(attr)
-    type_hints = get_type_hints(attr)
+    async def dispatch(request, data, entity_id=None):
+        """Send one action with trusted metadata and adapt its reply."""
+        # 0. Only ActorModel performs typed conversion in its inbox.
+        meta = {'user': _get_user(request), 'model_cls': model_class}
+        if deferred:
+            meta['http_args'] = True
+            merged = {**request.query_params, **data}
+            payload = {
+                name: merged[name] for name in sig.parameters
+                if name not in ('self', 'cls', 'user')
+                and merged.get(name) is not None
+            }
+        else:
+            payload = await _parse_method_args(
+                sig, get_type_hints(exposed.bound), data, request,
+            )
+        if entity_id is not None:
+            payload['id'] = entity_id
+        # 1. Both response formats send the same addressed action.
+        tx = TX(exposed.name, api_adapter.addr, addr, payload, meta)
+        if not stream:
+            return _response_or_raise(
+                await api_adapter.request(tx, timeout=30.0),
+            )
+        tx.meta['stream'] = True
+        return StreamingResponse(
+            _sse_from_stream(api_adapter, tx),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache, no-transform",
+                "X-Accel-Buffering": "no",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
 
-    if is_instance_method:
+    if exposed.requires_instance:
 
-        @router.api_route(full_route, methods=methods, tags=[tag],
-                          name=f"custom_{addr}_{attr_name}")
+        @register
         async def custom_with_id(
             request: Request,
             id: int = Path(...),
             data: Dict[str, Any] = Body(default={}),
-            _attr=attr, _attr_name=attr_name, _sig=sig,
-            _type_hints=type_hints, _addr=addr, _cls=model_class,
         ):
             """Dispatch an instance action using its path ID."""
-            user = _get_user(request)
-            # Build data payload from body params
-            payload = await _parse_method_args(_sig, _type_hints, data, request)
-            payload['id'] = id
-
-            response = await api_adapter.request(
-                TX(
-                    name=_attr_name, source=api_adapter.addr, target=_addr,
-                    data=payload,
-                    meta={'user': user, 'model_cls': _cls},
-                ),
-                timeout=30.0,
-            )
-            return _response_or_raise(response)
+            return await dispatch(request, data, id)
     else:
 
-        @router.api_route(full_route, methods=methods, tags=[tag],
-                          name=f"custom_{addr}_{attr_name}")
+        @register
         async def custom_no_id(
             request: Request,
             data: Dict[str, Any] = Body(default={}),
-            _attr=attr, _attr_name=attr_name, _sig=sig,
-            _type_hints=type_hints, _addr=addr, _cls=model_class,
         ):
             """Dispatch a class action without an instance ID."""
-            user = _get_user(request)
-            payload = await _parse_method_args(_sig, _type_hints, data, request)
-
-            response = await api_adapter.request(
-                TX(
-                    name=_attr_name, source=api_adapter.addr, target=_addr,
-                    data=payload,
-                    meta={'user': user, 'model_cls': _cls},
-                ),
-                timeout=30.0,
-            )
-            return _response_or_raise(response)
+            return await dispatch(request, data)
 
 
 async def _sse_from_stream(adapter, tx):
@@ -511,74 +488,6 @@ async def _sse_from_stream(adapter, tx):
         yield _sse_frame('chunk', tx_dict)
 
 
-def _add_streaming_handler(
-    router, api_adapter, model_class, attr, attr_name,
-    full_route, methods, tag, is_instance_method, addr,
-):
-    """SSE route for streaming @expose_route methods (Level 3)."""
-    from inspect import signature as get_sig
-    from typing import get_type_hints
-    sig = get_sig(attr)
-    type_hints = get_type_hints(attr)
-
-    if is_instance_method:
-
-        @router.api_route(full_route, methods=methods, tags=[tag],
-                          name=f"stream_{addr}_{attr_name}")
-        async def stream_with_id(
-            request: Request,
-            id: int = Path(...),
-            data: Dict[str, Any] = Body(default={}),
-            _attr=attr, _attr_name=attr_name, _sig=sig,
-            _type_hints=type_hints, _addr=addr, _cls=model_class,
-        ):
-            """Dispatch an instance action and return its SSE stream."""
-            user = _get_user(request)
-            payload = await _parse_method_args(_sig, _type_hints, data, request)
-            payload['id'] = id
-            tx = TX(
-                name=_attr_name, source=api_adapter.addr, target=_addr,
-                data=payload,
-                meta={'user': user, 'model_cls': _cls, 'stream': True},
-            )
-            return StreamingResponse(
-                _sse_from_stream(api_adapter, tx),
-                media_type="text/event-stream",
-                headers={
-                    "Cache-Control": "no-cache, no-transform",
-                    "X-Accel-Buffering": "no",
-                    "X-Content-Type-Options": "nosniff",
-                },
-            )
-    else:
-
-        @router.api_route(full_route, methods=methods, tags=[tag],
-                          name=f"stream_{addr}_{attr_name}")
-        async def stream_no_id(
-            request: Request,
-            data: Dict[str, Any] = Body(default={}),
-            _attr=attr, _attr_name=attr_name, _sig=sig,
-            _type_hints=type_hints, _addr=addr, _cls=model_class,
-        ):
-            """Dispatch a class action and return its SSE stream."""
-            user = _get_user(request)
-            payload = await _parse_method_args(_sig, _type_hints, data, request)
-            tx = TX(
-                name=_attr_name, source=api_adapter.addr, target=_addr,
-                data=payload,
-                meta={'user': user, 'model_cls': _cls, 'stream': True},
-            )
-            return StreamingResponse(
-                _sse_from_stream(api_adapter, tx),
-                media_type="text/event-stream",
-                headers={
-                    "Cache-Control": "no-cache, no-transform",
-                    "X-Accel-Buffering": "no",
-                    "X-Content-Type-Options": "nosniff",
-                },
-            )
-
-
 async def _parse_method_args(sig, type_hints, data, request):
     """Parse method arguments from request body or query params.
 
@@ -596,37 +505,17 @@ async def _parse_method_args(sig, type_hints, data, request):
         if raw is None:
             continue
         try:
-            from n3tx_core.utils.materialize import materialize_arg
-            raw = await materialize_arg(
-                raw,
-                param_type,
-                user=_get_user(request),
-                context={'param': name},
+            payload[name] = await materialize_http_arg(
+                name, raw, param_type, user=_get_user(request),
             )
-            if (isinstance(param_type, type)
-                    and issubclass(param_type, BaseModel)):
-                payload[name] = (
-                    raw if isinstance(raw, param_type)
-                    else param_type(**raw) if isinstance(raw, dict)
-                    else param_type.model_validate(raw)
-                )
-            else:
-                payload[name] = param_type(raw)
-        except Exception as e:
-            from n3tx_core.utils.erroring import MethodError
-            if isinstance(e, MethodError):
-                raise HTTPException(status_code=e.status_code, detail=e.message)
-            raise HTTPException(
-                status_code=422,
-                detail=f"Invalid field '{name}': {e}",
-            )
+        except MethodError as e:
+            raise HTTPException(status_code=e.status_code, detail=e.message)
 
     # Inject user marker — handler_crud and custom handlers resolve this
     if 'user' in sig.parameters:
         user = _get_user(request)
         if user and user.get('user_id'):
             # Resolve full user instance if type hint is StorableMixin subclass
-            from n3tx_core.models.storable_mixin import StorableMixin
             user_type = type_hints.get('user')
             if (isinstance(user_type, type)
                     and issubclass(user_type, StorableMixin)
@@ -638,6 +527,7 @@ async def _parse_method_args(sig, type_hints, data, request):
     return payload
 
 # Changelog
+# - 2026-12-23: Bind action targets and defer ActorModel argument conversion.
 # - 2026-11-02: Add optional order_asc/order_desc HTTP query args.
 # - 2026-11-02: Forward decoded where objects through native LIST messages.
 # - 2026-11-10: Restore native HTTP list query forwarding from 123d825.

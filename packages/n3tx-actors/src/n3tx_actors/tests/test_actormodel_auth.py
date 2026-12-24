@@ -280,22 +280,29 @@ class TestHandlerCrudAuthIntegration:
             assert result['id'] == 1
 
     def test_handler_crud_list_reads_sql_filter_from_meta(self):
-        """List should read sql_filter from tx.meta if present."""
-        with patch.object(AuthTestModel, 'list', return_value={'data': [], 'meta': {}}) as mock_list:
+        """LIST intersects caller policy with metadata restrictions."""
+        # 0. Arrange the storage boundary and trusted restriction.
+        with patch.object(
+            AuthTestModel, 'list', return_value={'data': [], 'meta': {}},
+        ) as mock_list:
             tx = make_tx(
                 name='list',
                 target='auth_things',
                 data={'limit': 10, 'offset': 0},
                 meta={
-                    'user': {'user_id': 1, 'email': 'test@test.com', 'role': 'user'},
+                    'user': {
+                        'user_id': 1,
+                        'email': 'test@test.com',
+                        'role': 'user',
+                    },
                     'sql_filter': ('user_owner = ?', [1]),
                 },
             )
+            # 1. Exercise authenticated LIST dispatch.
             AuthTestModel.handler_crud(tx)
-
-            # Should pass sql_filter from meta (handler_crud also passes populate)
+            # 2. Assert policy and metadata SQL reach storage together.
             mock_list.assert_called_once_with(
-                sql_filter=('user_owner = ?', [1]),
+                sql_filter=('(1=1) AND (user_owner = ?)', [1]),
                 limit=10,
                 offset=0,
                 populate=None,
@@ -526,3 +533,7 @@ class TestResourceCleanup:
         assert result1 is None
         assert isinstance(result2, TX)
         assert result2.name == 'ERROR'
+
+
+# Changelog
+# - 2026-12-23: Expect LIST policy and metadata SQL intersection.

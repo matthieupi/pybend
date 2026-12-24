@@ -12,9 +12,9 @@ Environment → capability imports → model declarations
   └─ N3TXApp(...).model(...) → configure builder explicitly
 
 Both paths → build()
-              ├─ prepare explicit models, optional TTX and link models
+              ├─ prepare explicit models, capability dependencies and links
               ├─ clear registry → apply each registration (table writes)
-              ├─ provision assistant if configured (record writes)
+              ├─ run selected provisioners (possible record writes)
               ├─ FastAPIBackend → direct routes OR actor routes
               └─ discovery → static mounts → return ASGI app
 
@@ -129,15 +129,46 @@ the HTML and JavaScript delivered to the browser.
 Factory mounts `/_meta` and `/.well-known/agent.json`, using config.API_URL for
 public base/model/login URLs. Keep app_meta and descriptions free of secrets.
 
+### Capability dependencies
+
+`build()` consults the existing `register_mixin` declarations and the bases
+of explicitly selected models. It calls each declaring class's static
+`__bootstrap__(models, options)` once. The hook receives the explicit model
+classes and a build-local dictionary of explicit options. It consumes its
+own options with `pop` and returns `(required_models, provisioner_or_none)`.
+Return `(), None` when inactive. Unclaimed options stop the build before
+registration. A provisioner receives `registered_models` after registration.
+
+Only explicitly composed hosts select `NoteMixin`:
+
+```python
+class NoteMixin:
+    @staticmethod
+    def __bootstrap__(models, options):
+        return (Note,), None
+```
+
+Automatic dependencies use the builder's storage and are added once per
+table. An explicit registration takes precedence, including its storage.
+
 ### TTX Infrastructure and App Assistant Provisioning
 
-Import capabilities before declaring models. Bootstrap adds `n3tx_threads.TTX`
-when a selected model has a truthy `__agent__` or `__thread_roots__`, inherits
-`NoteMixin`, or when `app_agent` is supplied. Imports alone leave storage inactive.
+Import `n3tx_agents` before declaring models or configuring `app_agent`.
+Its registered `AgentMixin` selects `n3tx_threads.TTX` when a selected model
+has a truthy `__agent__` or `__thread_roots__`, or when `app_agent` is
+supplied (including `{}`). `NoteMixin` hosts select `Note` independently.
+Imports alone leave storage inactive.
 
-Use the single `ttx` table and `/TTX/<id>` identity for all typed views.
-Register TTX explicitly to override its storage. Automatic selection skips any
-existing registration for the table, so reserve that name for TTX.
+> [!IMPORTANT]
+>
+> `create_app(app_agent={})` no longer selects history without first importing
+> `n3tx_agents`. If the capability is missing, both the builder and factory
+> raise `RuntimeError` before registration rather than skipping provisioning.
+> For history alone, register `TTX` explicitly and omit `app_agent`.
+
+Register `Thread` and `Message` explicitly for User DMs. Register `TTX` or
+`Note` explicitly to override storage. Automatic selection skips an existing
+registration for the same table; reserve `ttx` and `notes` accordingly.
 
 A nonempty `app_agent` configuration can write or overwrite records at startup;
 review [provisioning rules](../../../docs/AGENTS.md#app_agent-startup-configuration).
@@ -178,3 +209,7 @@ Static package discovery can occur too late to inject model mixins.
 [CRUD grammar](../../../docs/API_CRUD_ENDPOINTS.md). Optional model hooks:
 `register_view_routes(router, tag=...)` for HTML shells and
 `register_extra_routes(router, tag=...)` for package wire formats.
+
+<!-- Changelog
+- 2026-12-23: Explain independent Note and execution storage selection.
+- 2026-12-24: Document capability-owned dependencies and provisioning. -->

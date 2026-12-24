@@ -7,7 +7,8 @@ Address the class by table name and put the row ID in `data`, for example
 
 ## Dispatch contract
 
-CRUD names are case-insensitive. For other names, dispatch tries an
+CRUD names are case-insensitive. The receiver's `handler_crud(tx)` can
+also handle capability-specific messages. For other names, dispatch tries an
 `@expose_route` method first, then a named `(data, tx)` handler.
 
 | TX name | `data` | Result |
@@ -18,13 +19,14 @@ CRUD names are case-insensitive. For other names, dispatch tries an
 | `list` | Optional `limit`, `offset`, `populate`, `depth`, `order_asc`, `order_desc`, `where` | List or `{data, meta}` |
 | `update` | Required `id` plus patch | Merged/validated entity response |
 | `delete` | Required `id` | `{deleted: id}` |
+| `DOCUMENT` | Only positive integer `id` and canonical local URL `doc` | `{ref: URL}` |
 
 Pass `where` as a dict in TX or JSON query text in HTTP. LIST combines it
 with policy SQL using AND before counting and paging. Choose one stored field
 and one sort direction. Invalid filters or ordering return 422. UPDATE keeps
 omitted fields and replaces supplied collections. The last write wins.
 
-Only exposed instance methods load a row from `data.id`. After action checks,
+Exposed instance methods load a row from `data.id`. After action checks,
 the handler materializes arguments and passes them by keyword, reserving `id`
 and `user` for dispatch and caller injection.
 
@@ -38,25 +40,57 @@ error. Return an explicit `model_response()` dict when enriched identity is need
 
 ```text
 Generated actor HTTP LIST
-  └─ NetworkAPI -> auth interceptor -> policy SQL in meta.sql_filter
-                                        ↓
-Internal Matrix LIST ──────────────> ActorModel LIST
-  (supply authorized filter)            └─ filter AND where -> count/page
+  └─ NetworkAPI → auth interceptor → read SQL in meta.sql_filter
+                                      │
+Matrix LIST with meta.user ───────────▶ ActorModel LIST
+                                        └─ list SQL AND extra SQL AND where
+                                             └─ count and page
 ```
 
 | Entry/boundary | Behavior |
 |---|---|
 | Generated actor HTTP | Supplies trusted `meta.user` (anonymous `{}`) and `meta.model_cls`; installs NetworkAPI auth interceptor |
-| Boundary interceptor | Public schema; create gate; LIST SQL filter; prechecks before resource-dependent checks; default authenticated custom-action gate |
+| Boundary interceptor | Public schema; create gate; LIST SQL filter; class action policy; instance actions deferred |
 | CRUD create/get/update/delete | Evaluate model rule, with fetched resource when applicable |
-| CRUD LIST | Consume `meta.sql_filter`; no independent authorization/filter derivation |
-| Exposed action | Evaluate explicit decorator `access=` with resolved resource when caller is not None |
-| Internal TX | Missing/None caller bypasses handler policy; absent model policy also passes CRUD |
+| CRUD LIST | Resolve `list` for `meta.user`, including anonymous `{}` |
+| Exposed action | Resolve explicit access or model policy after loading any required row, before argument conversion |
+| Internal DOCUMENT | Requires authenticated `meta.user` and a registered documentable class |
+| Other internal TX | Missing/None caller bypasses handler policy; extra SQL still applies |
+
+Direct HTTP, actor HTTP and caller-bound action TXs use the same
+[precedence](../../n3tx-core/docs/authorization.md#architecture). An
+inherited action uses the receiver's policy and exact Python method name.
+Generated agent tools send the same caller-bound TX, not an access grant.
 
 For Matrix and agent tools, authenticate the caller, restrict targets and
-handlers, and supply authorized LIST filters upstream. These calls bypass
-NetworkAPI's interceptor: even a valid caller alone gets no row filtering.
-Ordinary named handlers need their own checks.
+handlers, and set `meta.user` from that trusted identity, never the payload.
+Raw Matrix skips the HTTP `read` gate. Declare a SQL-capable `list` policy;
+missing rules fall back to the wildcard or AUTHENTICATED. Only server code
+may supply `meta.sql_filter` as an additional bound SQL predicate. Use
+`data.where` for public filters. Ordinary named handlers need their own checks.
+Population does not independently authorize children.
+
+### Internal document links
+
+```python
+reply = await root.request(TX(
+    "DOCUMENT", root.addr, "tickets",
+    {"id": 7, "doc": "https://app.test/Paper/3"}, {"user": caller},
+))
+if not reply.is_error:
+    print(reply.data["ref"])
+```
+
+Address the registered table, not an actor instance. Inbox interceptors and
+model handler restrictions still apply. `DocumentableMixin.handler_crud`
+handles the exact name `DOCUMENT` and delegates other names to `super()`.
+The name is not reserved on unrelated actors. The mixin loads the saved host
+and calls `host.DOCUMENT(doc, user=caller)`, preserving application overrides.
+The [native operation](../../../docs/MODELS.md#documenting-a-saved-record)
+checks host permission, canonical local identity and source read access.
+Only opted-in storable hosts support linking. Missing callers, extra fields
+(including body `user`) and denied requests return correlated errors.
+No HTTP route or SDK action is added.
 
 ### Caller arguments and protected fields
 
@@ -102,3 +136,7 @@ Source and regression cases:
 ## Changelog
 
 - 2026-12-13: Document status propagation for awaited action errors.
+- 2026-12-23: Trace actor HTTP and Matrix LIST policy intersection.
+- 2026-12-23: Document internal DOCUMENT dispatch and authorization.
+- 2026-12-23: Trace shared action checks before argument conversion.
+- 2026-12-24: Describe capability-owned dispatch for internal document links.

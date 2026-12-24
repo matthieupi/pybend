@@ -99,6 +99,9 @@ class NTTIcon extends HTMLElement {
     this.render();
   }
 
+  /** Keep the resolved icon intact when its owning card moves. */
+  connectedMoveCallback() {}
+
   /** Rerender after any observed attribute changes.
    * @returns {void} */
   attributeChangedCallback() {
@@ -159,5 +162,6 @@ class NTTIcon extends HTMLElement {
 customElements.define('ntx-icon', NTTIcon);
 
 /* Changelog
+ * - 2026-12-20: Preserve mounted icon content during native DOM moves.
  * - 2026-10-26: Allow inherited --icon-stroke-width SVG overrides with
  *   registered fallbacks; document and format the native icon renderer. */

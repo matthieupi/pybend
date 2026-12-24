@@ -42,13 +42,17 @@ SQLiteStorage(database='database.db', pool_size=4, reference_resolver=None,
 |---|---|
 | Connections | Pooled, `check_same_thread=False`, WAL, 5000 ms busy timeout |
 | Concurrency | SQLite single-writer behavior; timeout can still end in lock errors |
-| Failure cleanup | Pool return does not roll back an open transaction after an exception |
+| Failure cleanup | Roll back failed writes; discard unfinished leases |
 | Test storage | File-backed temporary database; separate `:memory:` connections may see different stores |
 | Identifiers | `^[a-zA-Z_][a-zA-Z0-9_]*$`; values are bound parameters |
 | `auto_migrate` | Keyword-only Boolean controlling model registration, detailed below |
 
 After an uncertain write, verify the stored state before retrying. Keep raw
 SQL filters and identifiers under application control.
+
+Each native CRUD write commits independently. SQLite rolls back a failed
+statement or commit within that operation, not earlier writes. Actor lifecycle
+events are scheduled directly and require a running loop for subscribers.
 
 ### StorableMixin CRUD
 
@@ -68,6 +72,13 @@ Use `Product.get(saved.id, as_dict=True)` for storage data before deletion,
 or `updated.model_response()` for an enriched response. `list(ids=[1, 2])`
 selects IDs. With `sql_filter=('price > ?', [10])`, the mixin combines that
 trusted condition and the public `where` with AND before calling the backend.
+
+`storage.utils.intersect_sql` groups each server `(clause, params)` before
+joining with AND. SQLite adds selected IDs the same way before counting and
+paging. Supply one value per anonymous `?` in each group. Named or numbered
+bindings, comments, statement delimiters and unbalanced groups or quotes
+raise `ValueError`. This checks composition, not SQL syntax or safety for
+untrusted input. Only pass application-owned SQL.
 
 Shared [predicate syntax](../../../docs/API_CRUD_ENDPOINTS.md#list-resources)
 supports comparisons, membership, literal text contains and `$or`/`$and`.
@@ -102,8 +113,8 @@ Use the returned instance.
 | Empty patch | Current entity, no write |
 
 Generated HTTP adds [protected-field and patch-policy checks](../../../docs/API_CRUD_ENDPOINTS.md#update-resource);
-trusted Python updates do not. Read/validate/write has no optimistic version
-check or spanning transaction. Saves and domain append/remove/toggle actions are
+trusted Python updates do not. Read/validate/write has no optimistic
+version check or spanning transaction. Saves and domain collection actions are
 last-write-wins unless the application supplies concurrency control.
 
 ### Pagination Response Shape
@@ -265,3 +276,6 @@ place. `down()` cannot recover dropped data; keep a tested backup.
 ## Changelog
 
 - 2026-12-13: Describe scope indexes and scoped-table compatibility checks.
+- 2026-12-17: Document private SQLite transactions and pool cleanup.
+- 2026-12-23: Describe independent CRUD writes and lifecycle publication.
+- 2026-12-24: Document grouped LIST predicates and positional binding checks.

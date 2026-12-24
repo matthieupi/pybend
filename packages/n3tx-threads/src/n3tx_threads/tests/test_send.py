@@ -1,5 +1,7 @@
-"""Protect TTX causal delivery at four native Actor/Matrix boundaries.
+"""test_send — protect causal delivery at native Actor/Matrix boundaries.
 
+From the N3TX root with a prepared interpreter:
+    python -m pytest --pyargs n3tx_threads.tests.test_send -q
 Disposable canonical storage and real one-way recipients cover detached sends,
 class replies, middleware delegation and fail-closed context validation. These
 trusted Python tests do not install application middleware or capture history.
@@ -19,7 +21,7 @@ from n3tx_core.models.proto_model import ProtoModel
 from n3tx_core.storage.sqlite_storage import SQLiteStorage
 from n3tx_core.utils.descriptors import fullmethod
 from n3tx_core.utils.registrar import register_model, registered_models
-from n3tx_threads import TTX
+from n3tx_threads import Message, Note, Thread, TTX
 
 
 @pytest.fixture
@@ -28,12 +30,16 @@ def send_context(tmp_path):
     # 0. Preserve exact bindings, including absent own class attributes.
     missing = object()
     original_root = Actor.root()
+    models = (TTX, Thread, Message, Note)
     attributes = {
-        name: TTX.__dict__.get(name, missing)
-        for name in (
-            "storage", "__matrix__", "__children__", "__interceptors__",
-            "_subscribers",
-        )
+        model: {
+            name: model.__dict__.get(name, missing)
+            for name in (
+                "storage", "__matrix__", "__children__", "__interceptors__",
+                "_subscribers",
+            )
+        }
+        for model in models
     }
     registries = (
         registered_models, ProtoModel._schema_cache,
@@ -57,13 +63,14 @@ def send_context(tmp_path):
         database=str(tmp_path / "send.sqlite3"), pool_size=1,
     )
     try:
-        # 1. Register only canonical storage and native routing participants.
+        # 1. Register each native model with its own table and actor address.
         Actor.root(root)
-        TTX.__matrix__ = root
-        TTX.__children__, TTX.__interceptors__ = {}, {}
-        TTX._subscribers = []
-        register_model(TTX, storage=storage)
-        root.register(TTX)
+        for model in models:
+            model.__matrix__ = root
+            model.__children__, model.__interceptors__ = {}, {}
+            model._subscribers = []
+            register_model(model, storage=storage)
+            root.register(model)
         root.register(Recipient)
         yield root, deliveries
     finally:
@@ -78,11 +85,12 @@ def send_context(tmp_path):
         root.children.clear()
         root._interceptors.clear()
         Actor.__matrix__ = original_root
-        for name, value in attributes.items():
-            if value is missing:
-                delattr(TTX, name)
-            else:
-                setattr(TTX, name, value)
+        for model, bindings in attributes.items():
+            for name, value in bindings.items():
+                if value is missing:
+                    delattr(model, name)
+                else:
+                    setattr(model, name, value)
         for registry, snapshot in zip(registries, snapshots):
             registry.clear()
             registry.update(snapshot)
@@ -249,3 +257,5 @@ async def test_invalid_context_fails_before_routing(send_context):
 #   Shorten overlong prose and require ValueError for missing saved contexts.
 #   Consolidate into four boundary tests; retain native state and pool cleanup.
 #   Retain class/instance/class interceptor order in the existing boundary case.
+# - 2026-12-23: Isolate independent native thread-family registrations.
+# - 2026-12-23: Document the focused invocation and fixture boundary.

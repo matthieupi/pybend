@@ -1,15 +1,14 @@
-"""Native destination capture with one task-local canonical TTX context.
+"""ThreadedMixin — capture execution frames at destination inboxes.
 
-API: ThreadedMixin captures declared root actions and participating nested
-destinations; invoke_threaded bridges authorized HTTP methods into Matrix.
-current_execution contains only a saved TTX or None. _ttx_execution scopes an
-already authorized owner without changing native dispatch.
+    await invoke_threaded(model, method, arguments, *, user) → TX reply
+    current_execution.get() → active TTX or None
+    _ttx_execution(ttx) → scoped binding for an authorized saved TTX
 
-Boundary: routing and correlation stay native. Authentication/schema traffic
-is excluded; caller objects and runtime configuration are never persisted.
-Agent commands reuse their authorized preallocated root; other operations save
-fresh frames with the current TTX as source. No UUID deduplication, replay or
-atomic coupling to business effects is supplied."""
+Compose before ActorModel and declare __thread_roots__ on destinations.
+Register TTX. Authorize before dispatch. Frames and business effects are
+separate writes; never enable capture on credential-bearing actors.
+    reply = await invoke_threaded(job, "START", {}, user=caller)
+    assert not reply.is_error"""
 
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -37,7 +36,7 @@ _EXCLUDED = frozenset({"schema", "login", "register", "register_user"})
 @contextmanager
 def _ttx_execution(ttx: TTX) -> Iterator[TTX]:
     """Bind one authorized saved owner and always restore the parent context."""
-    if not isinstance(ttx, TTX) or ttx.id <= 0:
+    if type(ttx) is not TTX or ttx.id <= 0:
         raise ValueError("Execution requires a saved TTX")
     token = current_execution.set(ttx)
     try:
@@ -168,3 +167,4 @@ class ThreadedMixin:
 # - 2026-10-31: Record arrivals only at the envelope's exact destination.
 # - 2026-10-31: Record only inbox arrivals; remove send capture and its guard.
 # - 2026-10-31: Add opt-in native TX capture without global Matrix observation.
+# - 2026-12-23: Bind execution only to base TTX rows.

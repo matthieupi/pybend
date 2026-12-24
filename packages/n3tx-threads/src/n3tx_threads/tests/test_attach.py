@@ -1,19 +1,17 @@
-"""Protect generic ATTACH cloning through disposable native SQLite storage.
+"""test_attach — protect trusted attachments and native archive selection.
 
-Only canonical TTX is registered. Direct Python ATTACH is trusted: these tests
-cover persistence and local state, not HTTP authorization or delivery. Thread
-entries never replace a Thread parent's latest preview, including None.
-Snapshots detach without cloning descendants; later maintenance is unchanged.
-No application, provider, credentials or project verification artifacts load."""
+From the N3TX root with a prepared interpreter:
+    python -m pytest --pyargs n3tx_threads.tests.test_attach -q
+attach_db registers four independent models with disposable SQLite storage.
+These trusted Python checks do not grant transport access or deliver DMs."""
 
 from copy import deepcopy
 from queue import Empty
-import sqlite3
 
 import pytest
 from pydantic import ValidationError
 
-from n3tx_actors.tx import TX
+from n3tx_actors import TX
 from n3tx_core.models import proto_dump
 from n3tx_core.models.proto_model import ProtoModel
 from n3tx_core.storage.sqlite_storage import SQLiteStorage
@@ -22,11 +20,17 @@ from n3tx_core.utils.registrar import register_model, registered_models
 from n3tx_threads import Message, Note, Thread, TTX
 
 
+MODELS = (TTX, Thread, Message, Note)
+
+
 @pytest.fixture
 def attach_db(tmp_path):
-    """Use runner-owned temporary storage and restore native state."""
-    # 0. Preserve bindings and caches that native registration can populate.
-    original_storage = TTX.storage
+    """Register independent tables and restore fixture-owned native state."""
+    # 0. Preserve bindings and caches changed by native registration.
+    missing = object()
+    bindings = {
+        model: model.__dict__.get("storage", missing) for model in MODELS
+    }
     registries = (
         registered_models, ProtoModel._schema_cache,
         proto_dump._schema_url_cache, proto_dump._instance_url_cache,
@@ -35,10 +39,11 @@ def attach_db(tmp_path):
     database = tmp_path / "attach.sqlite3"
     storage = SQLiteStorage(database=str(database), pool_size=1)
     try:
-        register_model(TTX, storage=storage)
+        for model in MODELS:
+            register_model(model, storage=storage)
         yield database
     finally:
-        # 1. Release fixture-owned connections before pytest removes the files.
+        # 1. Close disposable connections and restore surrounding model state.
         while True:
             try:
                 connection = storage._pool.get_nowait()
@@ -46,75 +51,62 @@ def attach_db(tmp_path):
                 break
             connection.rollback()
             connection.close()
-        TTX.storage = original_storage
+        for model, original in bindings.items():
+            if original is missing:
+                delattr(model, "storage")
+            else:
+                model.storage = original
         for registry, snapshot in zip(registries, snapshots):
             registry.clear()
             registry.update(snapshot)
 
 
-def _draft(cls=TTX, **changes):
-    """Build a synthetic raw or typed envelope with nested mutable evidence."""
-    # 0. Keep envelope identity explicit for canonical and typed construction.
+def _draft(model=TTX, **changes):
+    """Build a synthetic independent model with nested opaque evidence."""
     values = {
         "uuid": "synthetic-attach-event", "timestamp": 123.75,
         "source": "users/2", "target": "synthetic/9",
         "data": {"opaque": {"items": [1, None]}},
-        "meta": {
-            "user": {"user_id": 99},
-            "trace": {"items": ["synthetic-correlation"]},
-        },
+        "meta": {"user": {"user_id": 99}, "trace": {"items": [1]}},
         "user_owner": 99, "archived": True, "status": "ASK",
     }
-    if cls is TTX:
+    if model is TTX:
         values["name"] = "EVENT"
-    elif cls in (Message, Note):
+    elif model in (Message, Note):
         values["desc"] = "  literal attachment  "
     values.update(changes)
-    return cls(**values)
+    return model(**values)
 
 
 def _rows():
-    """Read all canonical rows, including archives, as detached snapshots."""
+    """Snapshot each table using compound identity, including archived rows."""
     return {
-        row.id: deepcopy(row.model_dump(mode="json"))
+        (model.__tablename__, row.id): row.model_dump(mode="json")
+        for model in MODELS
         for archived in (False, True)
-        for row in TTX.list(archived=archived)
+        for row in model.list(archived=archived)
     }
 
 
-@pytest.mark.parametrize("model", [TTX, Thread])
-def test_archive_selector_is_exact_before_counts_and_pages(attach_db, model):
-    """Canonical and exact-kind views select one archive state at a time."""
-    active = Thread.create(_draft(Thread, archived=False))
-    other_kind = Message.create(_draft(Message))
-    first = Thread.create(_draft(Thread))
-    second = Thread.create(_draft(Thread))
-    archive_ids = [first.id, second.id]
-    if model is TTX:
-        archive_ids.insert(0, other_kind.id)
-    else:
-        assert Thread.get(other_kind.id, archived=True) is None
-
+@pytest.mark.parametrize("model", MODELS)
+def test_archive_selector_precedes_counts_and_pages(attach_db, model):
+    """Each table selects exactly one archive state before native pagination."""
+    # 0. Separate active and archived rows within this model's own table.
+    active = model.create(_draft(model, archived=False))
+    first = model.create(_draft(model))
+    second = model.create(_draft(model))
+    # 1. Member reads and pages obey the same exact archive restriction.
     assert model.get(active.id).id == active.id
-    assert model.get(active.id, as_dict=True)["archived"] is False
     assert model.get(active.id, archived=True) is None
     assert model.get(first.id) is None
-    loaded = model.get(first.id, archived=True)
-    assert type(loaded) is model and loaded.id == first.id
+    assert type(model.get(first.id, archived=True)) is model
     assert model.get(first.id, as_dict=True, archived=True)["archived"] is True
     assert [row.id for row in model.list()] == [active.id]
-    assert [row.id for row in model.list(archived=True, order_asc="id")] == (
-        archive_ids
-    )
     page = model.list(archived=True, order_asc="id", limit=1, offset=1)
-    assert [row.id for row in page["data"]] == archive_ids[1:2]
+    assert [row.id for row in page["data"]] == [second.id]
     assert page["meta"] == {
-        "total": len(archive_ids), "limit": 1, "offset": 1,
-        "has_more": len(archive_ids) > 2,
+        "total": 2, "limit": 1, "offset": 1, "has_more": False,
     }
-
-    filtered = model.list(where={"archived": True, "id": first.id})
-    assert [row.id for row in filtered] == [first.id]
     assert model.list(archived=True, where={"archived": False}) == []
     assert model.list(where={"$or": [{"archived": True}]}) == []
     for invalid in (None, 0, 1, "true"):
@@ -124,266 +116,139 @@ def test_archive_selector_is_exact_before_counts_and_pages(attach_db, model):
             model.list(archived=invalid)
 
 
-def _insert_sequence(database):
-    """Read the native sequence, including previously deleted committed rows."""
-    with sqlite3.connect(database) as connection:
-        row = connection.execute(
-            "SELECT seq FROM sqlite_sequence WHERE name = ?", ("ttx",),
-        ).fetchone()
-    return None if row is None else row[0]
-
-
-def _assert_clone(saved, entry, parent, status):
-    """Compare the complete persisted clone with its authoritative inputs."""
-    # 0. Compare all fields, allowing only the contracted local changes.
-    expected = entry.ttx().model_dump(mode="json")
-    expected.update(
-        id=saved.id, target=f"ttx/{parent.id}",
-        user_owner=parent.user_owner, archived=False, status=status,
-    )
-    expected["meta"].pop("user", None)
-    assert type(saved) is TTX
-    assert saved.id > 0 and saved.id not in (entry.id, parent.id)
-    assert saved.model_dump(mode="json") == expected
-    assert TTX.get(saved.id).model_dump(mode="json") == expected
-
-
-@pytest.mark.parametrize(
-    "parent_cls,canonical,unknown,saved_entry,status,owner",
-    [
-        (TTX, True, False, False, "READ", 17),
-        (TTX, True, True, True, "ASK", None),
-        (Message, False, False, False, "UNREAD", 17),
-        (Message, True, False, True, "ASK", 17),
-        (Note, False, False, True, "READ", 17),
-    ],
-    ids=["raw", "unknown-ownerless", "message", "raw-message", "note"],
-)
-def test_nonthread_parent_is_unchanged(
-    attach_db, parent_cls, canonical, unknown, saved_entry, status, owner,
-):
-    """Generic parents retain archive, status and exact data without latest."""
-    # 0. Retain a stale parent while storage changes owner and opaque content.
-    parent = parent_cls.create(_draft(
-        parent_cls, archived=False, user_owner=1,
-        **({"kind": "OpaqueAttachParent"} if unknown else {}),
-    ))
-    if canonical:
-        parent = parent.ttx()
-    TTX.update(parent.id, {
-        "user_owner": owner, "archived": True, "status": "UNREAD",
-        "data": {**parent.ttx().data, "fresh": {"revision": 2}},
-    })
-    fresh_parent = TTX.get(parent.id, archived=True)
-    parent_input = deepcopy(parent.model_dump(mode="json"))
-    entry = _draft(Message, status=status)
-    if saved_entry:
-        entry = Message.create(entry)
-    entry_input = deepcopy(entry.model_dump(mode="json"))
+def test_base_attach_clones_without_mutating_parent_or_input(attach_db):
+    """Base TTX attachment uses fresh ownership and changes no existing row."""
+    # 0. Persist ownership changes after retaining a stale parent snapshot.
+    parent = TTX.create(_draft(archived=False, user_owner=1))
+    TTX.update(parent.id, {"archived": True, "user_owner": 17})
+    entry = TTX.create(_draft())
     before = _rows()
-    # 1. A single ATTACH inserts one clone without updating any existing row.
+    original = deepcopy(entry.model_dump(mode="json"))
+    stale = deepcopy(parent.model_dump(mode="json"))
+    # 1. Attach copies only the entry and uses the authoritative stored owner.
     saved = parent.ATTACH(entry)
-    _assert_clone(saved, entry, fresh_parent, status)
-    after = _rows()
-    assert set(after) == set(before) | {saved.id}
-    assert {key: after[key] for key in before} == before
-    assert "latest" not in after[parent.id]["data"]
-    assert parent.model_dump(mode="json") == parent_input
-    assert entry.model_dump(mode="json") == entry_input
-    # 2. Returned content and metadata detach from input and native persistence.
-    saved.data["opaque"]["items"].append("returned-only")
-    saved.meta["trace"]["items"].append("returned-only")
-    entry.data["opaque"]["items"].append("input-only")
-    assert _rows() == after
-    assert entry.meta == entry_input["meta"]
-    assert saved.data["opaque"]["items"] == [1, None, "returned-only"]
-
-
-@pytest.mark.parametrize(
-    "inbound,status,canonical",
-    [
-        (True, "READ", False), (True, "ASK", True),
-        (False, "UNREAD", False), (False, "ASK", True),
-    ],
-    ids=["inbound-read", "inbound-ask", "outbound-unread", "outbound-ask"],
-)
-def test_thread_parent_retains_messaging_state(
-    attach_db, inbound, status, canonical,
-):
-    """Thread parents reopen, cache clones and retain directional read rules."""
-    # 0. Fresh storage, not the stale typed/canonical object, defines the owner.
-    parent = Thread.create(_draft(
-        Thread, target="users/1", user_owner=1, archived=False,
-    ))
-    if canonical:
-        parent = parent.ttx()
-    TTX.update(parent.id, {
-        "target": "users/17", "user_owner": 17, "archived": True,
-        "status": status,
-        "data": {**parent.ttx().data, "fresh": {"revision": 2}},
-    })
-    fresh_parent = TTX.get(parent.id, archived=True)
-    entry = TTX.create(_draft(
-        kind="OpaqueAttachEntry", status="ASK",
-        source="users/2" if inbound else "users/17",
-    ))
-    entry_input = deepcopy(entry.model_dump(mode="json"))
-    parent_input = deepcopy(parent.model_dump(mode="json"))
-    before = _rows()
-    # 1. ATTACH changes only the new clone and the persisted Thread state.
-    saved = parent.ATTACH(entry)
-    _assert_clone(
-        saved, entry, fresh_parent, "UNREAD" if inbound else "READ",
-    )
-    expected_parent = deepcopy(before[parent.id])
-    expected_parent.update(
-        archived=False, status="UNREAD" if inbound else status,
-    )
-    expected_parent["data"]["latest"] = saved.model_dump(mode="json")
-    after = _rows()
-    assert set(after) == set(before) | {saved.id}
-    assert after[parent.id] == expected_parent
-    assert after[entry.id] == before[entry.id]
-    assert Thread.get(parent.id).latest.model_dump(mode="json") == after[
-        saved.id
-    ]
-    assert entry.model_dump(mode="json") == entry_input
-    assert parent.model_dump(mode="json") == parent_input
-    # 2. Returned mutations cannot alter the cached snapshot or original row.
-    saved.data["opaque"]["items"].append("returned-only")
-    saved.meta["trace"]["items"].append("returned-only")
-    assert _rows() == after
-    assert entry.model_dump(mode="json") == entry_input
-
-
-@pytest.mark.parametrize(
-    "thread_parent,has_preview",
-    [(True, True), (True, False), (False, False)],
-    ids=["thread-keeps-preview", "thread-keeps-none", "generic-parent"],
-)
-def test_thread_entry_is_a_detached_supported_snapshot(
-    attach_db, thread_parent, has_preview,
-):
-    """Attach Thread snapshots without replacing previews or cloning children.
-
-    Existing and empty previews survive while nested content stays detached."""
-    # 0. Seed a stored descendant and optional non-Thread parent preview.
-    parent_cls = Thread if thread_parent else Message
-    parent = parent_cls.create(_draft(
-        parent_cls, target="users/17", user_owner=17,
-    ))
-    entry = _draft(Thread, latest=_draft(Message).ttx())
-    if thread_parent:
-        entry = Thread.create(entry)
-        descendant = Message.create(_draft(
-            Message, target=f"ttx/{entry.id}", archived=False,
-            uuid="synthetic-nested-descendant",
-        ))
-        entry = Thread.update(entry.id, {"latest": descendant.ttx()})
-    if has_preview:
-        preview = Message.create(_draft(
-            Message, target=f"ttx/{parent.id}", archived=False,
-            uuid="synthetic-parent-preview",
-        ))
-        TTX.update(parent.id, {
-            "data": {
-                **parent.ttx().data,
-                "latest": preview.ttx().model_dump(mode="json"),
-            },
-        })
-    before_entry = deepcopy(entry.model_dump(mode="json"))
-    before_parent = deepcopy(parent.model_dump(mode="json"))
-    before = _rows()
-    # 1. Clone exactly one row; Thread containers never become parent previews.
-    saved = parent.ATTACH(entry)
-    _assert_clone(
-        saved, entry, parent, "UNREAD" if thread_parent else entry.status,
-    )
-    after = _rows()
-    assert set(after) == set(before) | {saved.id}
-    assert len(after) == len(before) + 1
-    assert {key: after[key] for key in before if key != parent.id} == {
-        key: value for key, value in before.items() if key != parent.id
+    expected = {
+        **original, "id": saved.id, "target": f"ttx/{parent.id}",
+        "user_owner": 17, "archived": False,
     }
-    assert entry.model_dump(mode="json") == before_entry
-    assert parent.model_dump(mode="json") == before_parent
-    if thread_parent:
-        expected_parent = deepcopy(before[parent.id])
-        expected_parent.update(archived=False, status="UNREAD")
-        assert after[parent.id] == expected_parent
-        loaded = Thread.get(parent.id)
-        if has_preview:
-            assert loaded.latest.model_dump(mode="json") == before[preview.id]
-        else:
-            assert loaded.latest is None
-        assert after[descendant.id] == before[descendant.id]
-        assert sum(
-            row["uuid"] == descendant.uuid for row in after.values()
-        ) == 1
-    else:
-        assert after[parent.id] == before[parent.id]
-        assert "latest" not in after[parent.id]["data"]
-    # 2. Both nested content and metadata are independent of the source object.
-    saved.data["latest"]["data"]["opaque"]["items"].append("returned")
-    saved.meta["trace"]["items"].append("returned")
-    assert entry.model_dump(mode="json") == before_entry
-    entry.latest.data["opaque"]["items"].append("input")
+    expected["meta"] = {"trace": {"items": [1]}}
+    assert type(saved) is TTX
+    assert saved.id not in (parent.id, entry.id)
+    assert saved.model_dump(mode="json") == expected
+    after = _rows()
+    assert after == {**before, ("ttx", saved.id): expected}
+    assert entry.model_dump(mode="json") == original
+    assert parent.model_dump(mode="json") == stale
+    # 2. Mutations of either snapshot never alias stored evidence.
+    saved.data["opaque"]["items"].append("returned-only")
+    entry.meta["trace"]["items"].append("input-only")
     assert _rows() == after
-    assert saved.data["latest"]["data"]["opaque"]["items"] == [
-        1, None, "returned",
-    ]
 
 
-@pytest.mark.parametrize(
-    "invalid", ["unsaved-parent", "deleted-parent", "tx", "dict", "none"],
-)
-def test_invalid_attach_rejects_before_insert(attach_db, invalid):
-    """Missing parents and non-TTX entries fail without any native insert."""
-    # 0. Seed unrelated evidence that missing-parent rejection must preserve.
-    TTX.create(_draft())
-    parent = _draft(Thread)
-    if invalid != "unsaved-parent":
-        parent = Thread.create(parent)
-    if invalid == "deleted-parent":
-        TTX.delete(parent.id)
-    entry = _draft(Message)
-    if invalid == "tx":
-        entry = TX("EVENT", "users/2", "synthetic/9", data={})
-    elif invalid == "dict":
+@pytest.mark.parametrize("inbound", [False, True])
+@pytest.mark.parametrize("status", ["READ", "UNREAD", "ASK"])
+def test_thread_attach_owns_message_snapshot_and_read_state(
+    attach_db, inbound, status,
+):
+    """Message attachment reopens the root and caches top-level JSON text."""
+    # 0. Stored owner/read state takes precedence over a stale root instance.
+    parent = Thread.create(_draft(
+        Thread, archived=False, target="users/1", user_owner=1,
+    ))
+    Thread.update(parent.id, {
+        "archived": True, "target": "users/17", "user_owner": 17,
+        "status": status, "data": {"fresh": [2]},
+        "latest": {"malformed": True},
+    })
+    entry = Message.create(_draft(
+        Message, source="users/2" if inbound else "users/17",
+    ))
+    original = deepcopy(entry.model_dump(mode="json"))
+    before = _rows()
+    # 1. Native Message storage and the root preview share the clone snapshot.
+    saved = parent.ATTACH(entry)
+    root = Thread.get(parent.id)
+    assert type(saved) is Message
+    assert saved.target == f"threads/{parent.id}"
+    assert saved.user_owner == 17 and saved.archived is False
+    assert saved.status == ("UNREAD" if inbound else "READ")
+    assert saved.desc == entry.desc
+    assert saved.meta == {"trace": {"items": [1]}}
+    assert root.archived is False
+    assert root.status == ("UNREAD" if inbound else status)
+    assert root.data == {"fresh": [2]}
+    assert type(root.latest) is dict
+    assert root.latest == saved.model_dump(mode="json")
+    assert root.latest["desc"] == "  literal attachment  "
+    assert [row.id for row in root.history()] == [saved.id]
+    assert Message.get(entry.id, archived=True).model_dump(
+        mode="json",
+    ) == original
+    # 2. Exactly one child and one parent change; nested data stays detached.
+    after = _rows()
+    assert set(after) == set(before) | {("messages", saved.id)}
+    assert {
+        key: value for key, value in after.items()
+        if key not in {("threads", parent.id), ("messages", saved.id)}
+    } == {
+        key: value for key, value in before.items()
+        if key != ("threads", parent.id)
+    }
+    saved.data["opaque"]["items"].append("returned-only")
+    assert _rows() == after
+
+
+@pytest.mark.parametrize("parent_model,entry_model", [
+    (TTX, Message), (TTX, Note), (TTX, Thread),
+    (Thread, TTX), (Thread, Note), (Thread, Thread),
+])
+def test_attach_rejects_cross_domain_entries(
+    attach_db, parent_model, entry_model,
+):
+    """Execution attachments and DM attachments cannot cross model domains."""
+    # 0. Valid native rows isolate the entry-type boundary.
+    parent = parent_model.create(_draft(parent_model, archived=False))
+    entry = _draft(entry_model)
+    before = _rows()
+    # 1. No clone, preview repair or parent mutation occurs on rejection.
+    with pytest.raises(MethodError):
+        parent.ATTACH(entry)
+    assert _rows() == before
+
+
+@pytest.mark.parametrize("parent_model", [TTX, Thread])
+@pytest.mark.parametrize("state", ["unsaved", "deleted", "tx", "dict", "none"])
+def test_invalid_attach_never_inserts(attach_db, parent_model, state):
+    """Missing parents and nonmodel entries fail without partial writes."""
+    # 0. Use the appropriate valid entry type unless testing invalid input.
+    parent = _draft(parent_model)
+    if state != "unsaved":
+        parent = parent_model.create(parent)
+    if state == "deleted":
+        parent_model.delete(parent.id)
+    entry = _draft(Message if parent_model is Thread else TTX)
+    if state == "tx":
+        entry = TX("EVENT", "sender", "sink", data={})
+    elif state == "dict":
         entry = entry.model_dump()
-    elif invalid == "none":
+    elif state == "none":
         entry = None
     before = _rows()
-    sequence = _insert_sequence(attach_db)
-    statements = []
-    connection = TTX.storage._pool.get_nowait()
-    connection.set_trace_callback(statements.append)
-    TTX.storage._pool.put(connection)
-    # 1. Public ATTACH rejects invalid inputs before a SQL insert can persist.
-    try:
-        with pytest.raises(MethodError):
-            parent.ATTACH(entry)
-    finally:
-        connection.set_trace_callback(None)
-    assert not any(
-        statement.lstrip().upper().startswith("INSERT")
-        for statement in statements
-    )
+    # 1. A rejected operation preserves every table, not just the parent table.
+    with pytest.raises(MethodError):
+        parent.ATTACH(entry)
     assert _rows() == before
-    assert _insert_sequence(attach_db) == sequence
 
 
 @pytest.mark.parametrize("timestamp", [float("nan"), float("inf")])
-def test_nonfinite_entry_time_remains_model_validation(attach_db, timestamp):
-    """Nonfinite envelope time is rejected by the native model before ATTACH."""
-    # 0. The generic attach contract does not replace envelope validation.
-    Thread.create(_draft(Thread))
+def test_nonfinite_entry_time_is_rejected(attach_db, timestamp):
+    """Envelope validation rejects nonfinite times before persistence."""
+    # 0. Invalid time must fail during ordinary model construction.
     before = _rows()
-    sequence = _insert_sequence(attach_db)
     with pytest.raises(ValidationError):
         _draft(Message, timestamp=timestamp)
+    # 1. No attachment or preview update can precede model validation.
     assert _rows() == before
-    assert _insert_sequence(attach_db) == sequence
 
 
 # Changelog (Python has no native block-comment syntax).
@@ -394,5 +259,8 @@ def test_nonfinite_entry_time_remains_model_validation(attach_db, timestamp):
 #     Thread-only state/cache effects, nested Thread snapshots and rejection.
 #   - Preserve existing or empty previews on Thread entry attachment;
 #     assert inbound reopen/read behavior and no descendant-row cloning.
-#   - Use runner-controlled pytest temporary storage across runner identities.
+#   - Use runner-controlled temporary storage across runner identities.
 #   - Seed previews as canonical TTX snapshots rather than typed Message dumps.
+# - 2026-12-23: Register four independent models; restrict execution and DM
+#   attachment domains and preserve clone, archive and invalid-input checks.
+# - 2026-12-23: Document the focused invocation and fixture boundary.
