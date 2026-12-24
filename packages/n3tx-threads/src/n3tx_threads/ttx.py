@@ -453,7 +453,7 @@ class TTX(_Envelope, auto_register=False):
         if type(self) is not TTX:
             raise MethodError("Review unavailable", 403)
         try:
-            with TTX.storage._connection(write=True) as conn:
+            with TTX.storage._connection() as conn, conn:
                 changed = conn.execute(
                     "UPDATE ttx SET meta=json_set(meta,'$.review',json(?)) "
                     "WHERE id=? AND source=? AND target=? AND name=? "
@@ -579,4 +579,3 @@ class TTX(_Envelope, auto_register=False):
 # - 2026-12-23: Share text validation and reuse detached metadata dumps.
 # - 2026-12-24: Store opaque decisions without interpreting domain receipts.
 # - 2026-12-24: Pin complete review metadata and reject mixed-purpose roots.
-# - 2026-12-24: Respect SQLite lease ownership during review writes.

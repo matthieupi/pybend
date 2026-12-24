@@ -7,7 +7,7 @@ StorableMixin validates updates; SQLiteStorage binds rows and hydrates models.
     update(model_class, id, data), delete(model_class, id) → None
 
 Register before use. Default auto_migrate=True reconciles existing tables.
-Authorize first. Writes commit independently outside _transaction().
+Authorize before calling; each CRUD write commits independently.
 
     storage = SQLiteStorage(database='catalog.db')
     Product.set_storage(storage)
@@ -22,7 +22,6 @@ import logging
 import queue
 import re
 import sqlite3
-import threading
 from types import UnionType
 from typing import Any, Dict, List, Type, get_args, get_origin, Union
 
@@ -247,8 +246,7 @@ class SQLiteStorage(AbstractStorage):
     API: model CRUD, JSON/reference hydration and explicit population.
     Boundary: SQLiteMigration owns schema projection and reconciliation.
     auto_migrate=False creates absent tables but only validates existing ones.
-    Integration: registered models share pooled WAL connections and can
-    compose synchronous CRUD inside a private transaction.
+    Integration: registered models lease pooled WAL connections per operation.
     Marked bools use native integer binding and Pydantic read validation."""
 
     def __init__(
@@ -270,7 +268,6 @@ class SQLiteStorage(AbstractStorage):
         # check_same_thread=False is required because FastAPI/Starlette may
         # dispatch requests across threads; our pool handles thread safety.
         self._pool = queue.Queue(maxsize=pool_size)
-        self._local = threading.local()
         init_conn = sqlite3.connect(database, check_same_thread=False)
         init_conn.execute("PRAGMA journal_mode=WAL")
         init_conn.execute("PRAGMA busy_timeout=5000")
@@ -414,43 +411,13 @@ class SQLiteStorage(AbstractStorage):
             conn.close()
 
     @contextlib.contextmanager
-    def _connection(self, *, write: bool = False):
-        """Join synchronous CRUD or own the lease and any standalone write."""
-        # 0. Only the outer lease may commit or return the connection.
-        if hasattr(self._local, "connection"):
-            yield self._local.connection
-            return
-        # 1. SQLite rolls back failed writes, including failed commits.
+    def _connection(self):
+        """Lease one connection; writers enter its SQLite context to commit."""
         conn = self._get_conn()
         try:
-            with conn if write else contextlib.nullcontext():
-                yield conn
+            yield conn
         finally:
             self._put_conn(conn)
-
-    @contextlib.contextmanager
-    def _transaction(self):
-        """Compose same-storage CRUD on this thread without yielding control."""
-        if hasattr(self._local, "connection"):
-            raise RuntimeError("Nested SQLite transactions are not supported")
-        callbacks = []
-        with self._connection(write=True) as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            self._local.connection = conn
-            self._local.after_commit = callbacks
-            try:
-                yield
-            finally:
-                del self._local.connection
-                del self._local.after_commit
-        # A rollback or failed commit skips publication entirely.
-        for callback in callbacks:
-            callback()
-
-    @property
-    def _after_commit(self):
-        """Return the current transaction's pending effects, if any."""
-        return getattr(self._local, "after_commit", None)
 
     # ----------------------------------------------
     # SCHEMA (delegated to SQLiteMigration)
@@ -472,7 +439,7 @@ class SQLiteStorage(AbstractStorage):
 
     def create(self, model_class: Type[Any], data: Dict[str, Any]) -> Any:
         """Insert one native row, then construct its model."""
-        with self._connection(write=True) as conn:
+        with self._connection() as conn, conn:
             identity = self.insert(conn, model_class, data)
         data['id'] = identity
         logger.info("Record created with ID: %s", data['id'])
@@ -892,7 +859,7 @@ class SQLiteStorage(AbstractStorage):
         values.append(id)
         # 3. Apply the patch and report SQLite update failures.
         try:
-            with self._connection(write=True) as conn:
+            with self._connection() as conn, conn:
                 conn.execute(update_sql, values)
         except sqlite3.Error as e:
             raise RuntimeError(f"Database update failed: {e}") from e
@@ -905,7 +872,7 @@ class SQLiteStorage(AbstractStorage):
         """Delete one native row by its local ID."""
         table_name = _validate_identifier(model_class.__tablename__)
         delete_sql = f"DELETE FROM {table_name} WHERE id = ?"
-        with self._connection(write=True) as conn:
+        with self._connection() as conn, conn:
             conn.execute(delete_sql, (id,))
 
 
@@ -925,4 +892,5 @@ class SQLiteStorage(AbstractStorage):
 #   defaults and integer Boolean round trips for marked physical columns.
 # - 2026-12-12: Share native inserts with caller-owned SQLite transactions.
 # - 2026-12-17: Compose synchronous CRUD in a private SQLite transaction.
+# - 2026-12-23: Use SQLite's transaction context per CRUD write only.
 # - 2026-12-24: Intersect selected IDs before counting and paging.

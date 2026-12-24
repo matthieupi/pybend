@@ -672,51 +672,6 @@ class TestCRUDFlow:
         storage.update(M, original.id, {'name': 'recovered'})
         assert reader.get(M, original.id).name == 'recovered'
 
-    def test_transaction_reads_pending_refs_and_commits_together(self, storage, tmp_db):
-        Target = _make_model('test_targets', storage)
-
-        class Link(ProtoModel):
-            __tablename__: ClassVar[str] = 'test_links'
-            __storable__: ClassVar[bool] = True
-            target: Ref[Target]
-
-        Link.set_storage(storage)
-        storage.create_table(Link)
-        reader = SQLiteStorage(database=tmp_db)
-        with storage._transaction():
-            target = Target.create(Target(name='pending', value=1))
-            ref = f'http://storage:7100/{Target.__name__}/{target.id}'
-            link = Link.create(Link(target=ref))
-            assert Link.get(link.id).target == ref
-            assert [row.target for row in Link.list()] == [ref]
-            assert reader.get(Target, target.id) is None
-            assert reader.list(Link) == []
-
-        assert reader.get(Target, target.id).name == 'pending'
-        assert reader.get(Link, link.id).target == ref
-
-    def test_transaction_rolls_back_late_failure_and_releases_connection(self, storage, tmp_db):
-        M = _make_model('test_rollback', storage)
-        original = M.create(M(name='original', value=1))
-        removed = M.create(M(name='keep', value=2))
-        with pytest.raises(RuntimeError, match='late failure'):
-            with storage._transaction():
-                created = M.create(M(name='new', value=3))
-                M.update(original.id, {'name': 'changed'})
-                M.delete(removed.id)
-                assert M.get(original.id).name == 'changed'
-                assert M.get(removed.id) is None
-                raise RuntimeError('late failure')
-
-        assert storage._pool.qsize() == 1
-        with storage._connection() as conn:
-            assert not conn.in_transaction
-        assert M.get(created.id) is None
-        assert M.get(original.id).name == 'original'
-        assert M.get(removed.id).name == 'keep'
-        M.update(original.id, {'name': 'recovered'})
-        assert SQLiteStorage(database=tmp_db).get(M, original.id).name == 'recovered'
-
     def test_full_flow(self, storage, tmp_db):
         """Persist each ordinary CRUD operation independently."""
         M = _make_model('test_crud', storage)
