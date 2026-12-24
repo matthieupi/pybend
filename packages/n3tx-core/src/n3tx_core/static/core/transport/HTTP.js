@@ -1,24 +1,24 @@
+/** HTTP — authenticated JSON and SSE transport for NetworkAdapter.
+ * JSON null is a successful reply; undefined marks a handled response. */
 import Logging from '../../utils/Logging.js';
 import { showToast } from '../../utils/Toast.js';
 
 export default class HTTP {
-    constructor() {
-    }
-    
+
+    /** Return the default API prefix. */
     static baseURL(action) {
         return "/api/";
     }
 
     /**
      * Extract a human-readable error message from a parsed JSON body or a
-     * raw fetch Response.  Returns null when no error is detected.
-     */
+     * raw fetch Response. Returns null when no error is detected. */
     static _extractError(json, status) {
         if (!json || typeof json !== 'object') return null;
         // Pydantic 422: detail is an array of validation error objects
         if (Array.isArray(json.detail)) {
             return json.detail.map(e => {
-                const field = Array.isArray(e.loc) ? e.loc[e.loc.length - 1] : '?';
+                const field = Array.isArray(e.loc) ? e.loc.at(-1) : '?';
                 return `${field}: ${e.msg}`;
             }).join('; ');
         }
@@ -26,18 +26,16 @@ export default class HTTP {
         if (json.detail) return String(json.detail);
         // Legacy format (fallback)
         if (json.error) return String(json.error);
-        if (json.message && status && status >= 400) return String(json.message);
+        if (json.message && status >= 400) return String(json.message);
         return null;
     }
 
     /**
      * Extract structured validation errors from a Pydantic 422 response.
-     * Returns null for non-validation errors, or [{field, message, type, input}]
-     * for field-level display.
-     */
+     * Return null or field-level messages with input and type. */
     static _extractValidationErrors(json) {
         if (!json || typeof json !== 'object') return null;
-        if (!Array.isArray(json.detail) || json.detail.length === 0) return null;
+        if (!Array.isArray(json.detail) || !json.detail.length) return null;
         return json.detail.map(e => ({
             field: Array.isArray(e.loc) ? e.loc[e.loc.length - 1] : '?',
             message: e.msg,
@@ -46,9 +44,7 @@ export default class HTTP {
         }));
     }
 
-    /**
-     * Show a toast for an HTTP-level error (4xx / 5xx) with a parsed body.
-     */
+    /** Show a toast for an HTTP error with a parsed body. */
     static _toastHttpError(status, json) {
         const msg = HTTP._extractError(json, status)
             || `Request failed (${status})`;
@@ -57,8 +53,7 @@ export default class HTTP {
 
     /**
      * Check a successful (2xx) JSON response for an embedded error field.
-     * Some backend endpoints return 200 with {"error": "..."}.
-     */
+     * Some backend endpoints return 200 with {"error": "..."}. */
     static _checkBodyForError(json) {
         const msg = HTTP._extractError(json);
         if (msg) {
@@ -68,13 +63,14 @@ export default class HTTP {
         return false;
     }
     
-    static rpc(method_name, args={}, kwargs={}, onSuccess=()=>{}) {
-        let data= JSON.stringify({method_name: method_name, args:args, kwargs:kwargs})
-        HTTP.post('rpc', data, onSuccess, ()=>{alert("FAIL")})
-        
+    /** Submit a named remote procedure with positional and named inputs. */
+    static rpc(method_name, args = {}, kwargs = {}, onSuccess = () => {}) {
+        const data = JSON.stringify({ method_name, args, kwargs });
+        HTTP.post('rpc', data, onSuccess, () => alert("FAIL"));
     }
     
 
+    /** Read JSON and report missing resources separately. */
     static get(url, onSuccess, onError) {
         let token = window.localStorage['jwtToken'];
         let header = new Headers();
@@ -108,10 +104,8 @@ export default class HTTP {
             }
         }).then((resp) => {
             if (resp === undefined) return;
-            // Compat: expose_route debug envelope nests result under 'data' key
-            // when DEBUG=True. Check both locations for token auto-save.
-            // TODO: remove this fallback once responses use TX-based wire format
-            const token = resp.token || (resp.data && typeof resp.data === 'object' && resp.data.token);
+            // 1. Debug envelopes nest credentials under data.
+            const token = resp?.token || resp?.data?.token;
             if (token) {
                 window.localStorage['jwtToken'] = token;
             }
@@ -131,6 +125,7 @@ export default class HTTP {
 
     }
 
+    /** Update a resource and dispatch its JSON reply. */
     static put(url, data, onSuccess, onError) {
         let token = window.localStorage['jwtToken'];
         let header = new Headers();
@@ -167,9 +162,7 @@ export default class HTTP {
             }
         }).then((resp) => {
             if (resp === undefined) return;
-            // Compat: debug envelope nests token under 'data' — check both locations
-            // TODO: remove this fallback once responses use TX-based wire format
-            const token = resp.token || (resp.data && typeof resp.data === 'object' && resp.data.token);
+            const token = resp?.token || resp?.data?.token;
             if (token) {
                 window.localStorage['jwtToken'] = token;
             }
@@ -187,6 +180,7 @@ export default class HTTP {
         });
     }
 
+    /** Submit JSON and deliver the model action result, including null. */
     static post(url, data, onSuccess, onError) {
         let token = window.localStorage['jwtToken'];
         let header = new Headers();
@@ -223,9 +217,7 @@ export default class HTTP {
             }
         }).then((resp) => {
             if (resp === undefined) return;
-            // Compat: debug envelope nests token under 'data' — check both locations
-            // TODO: remove this fallback once responses use TX-based wire format
-            const token = resp.token || (resp.data && typeof resp.data === 'object' && resp.data.token);
+            const token = resp?.token || resp?.data?.token;
             if (token) {
                 window.localStorage['jwtToken'] = token;
             }
@@ -243,6 +235,7 @@ export default class HTTP {
         });
     }
 
+    /** Delete the target and dispatch its JSON reply. */
     static remove(url, onSuccess, onError) {
         let token = window.localStorage['jwtToken'];
         let header = new Headers();
@@ -283,6 +276,7 @@ export default class HTTP {
         });
     }
 
+    /** Clear expired credentials on unauthorized responses. */
     static checkIfUnauthorized(res) {
         if(res.status == 401) {
             // Clear the expired/invalid token to prevent redirect loops
@@ -293,6 +287,7 @@ export default class HTTP {
         return false;
     }
     
+    /** Recognize successful HTTP statuses. */
     static checkValidCode(res) {
         if (res.status==200){
             Logging.dev("[HTTP] OK")
@@ -312,6 +307,7 @@ export default class HTTP {
         return false;
     }
     
+    /** Log recognized resource errors. */
     static checkRessource(res){
         switch (res.status) {
             case 404:
@@ -348,8 +344,7 @@ export default class HTTP {
      * @param {Function} onChunk - Called for each streamed chunk
      * @param {Function} onDone - Called when the stream completes
      * @param {Function} onError - Called on error (HTTP or stream)
-     * @returns {{ cancel: Function }} - Call cancel() to abort the stream
-     */
+     * @returns {{ cancel: Function }} - Call cancel() to abort the stream */
     static stream(url, data, onChunk, onDone, onError) {
         const token = window.localStorage?.getItem('jwtToken');
         const headers = { 'Content-Type': 'application/json' };
@@ -368,6 +363,7 @@ export default class HTTP {
             const decoder = new TextDecoder();
             let buffer = '';
 
+            /** Forward complete events and retain an unfinished line. */
             function pump() {
                 reader.read().then(({ done, value }) => {
                     if (done) { if (!_done) onDone({}); return; }
@@ -376,14 +372,17 @@ export default class HTTP {
                     buffer = lines.pop();
                     let eventType = 'chunk';
                     for (const line of lines) {
-                        if (line.startsWith('event: ')) eventType = line.slice(7).trim();
-                        else if (line.startsWith('data: ')) {
+                        if (line.startsWith('event: ')) {
+                            eventType = line.slice(7).trim();
+                        } else if (line.startsWith('data: ')) {
                             try {
                                 const parsed = JSON.parse(line.slice(6));
                                 if (eventType === 'error') onError(parsed);
-                                else if (eventType === 'done') { _done = true; onDone(parsed); }
-                                else onChunk(parsed);
-                            } catch (e) { /* partial JSON, wait for more data */ }
+                                else if (eventType === 'done') {
+                                    _done = true;
+                                    onDone(parsed);
+                                } else onChunk(parsed);
+                            } catch (e) { /* Incomplete JSON. */ }
                         }
                     }
                     pump();
@@ -400,4 +399,6 @@ export default class HTTP {
     }
 }
 
-window.Http = HTTP
+window.Http = HTTP;
+
+// - 2026-12-16: Preserve nullable JSON replies during token discovery.

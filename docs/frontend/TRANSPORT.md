@@ -45,7 +45,9 @@ structured validation errors in `meta.validationErrors`.
 
 ## HTTP utility API
 
-For direct requests, import `HTTP` from `/core/transport/HTTP.js` and supply callbacks:
+Import `HTTP` from `/core/transport/HTTP.js` and supply callbacks.
+A successful JSON `null` reaches `onSuccess(null)` without changing the
+session token. It is not an empty HTTP body or a transport failure.
 
 ```text
 HTTP.get(url, onSuccess, onError)
@@ -114,3 +116,7 @@ and verify authorization and ordering on the WebSocket path.
 [Socket](../../packages/n3tx-core/src/n3tx_core/static/core/transport/Socket.js) ·
 [transport tests](../../tests/frontend/tests/transport/) ·
 [message protocol](MESSAGE_PROTOCOL.md).
+
+## Changelog
+
+- 2026-12-16: Document nullable JSON replies and token preservation.
