@@ -1,7 +1,8 @@
 # Browser actors and NTT entities
 
-This reference describes the JavaScript runtime, not the Python actor package.
-Start with [frontend architecture](ARCHITECTURE.md) for app setup.
+Use `NTT.attach` to wait for a model, `NTT.get` to inspect the browser cache
+and `call` to send a request. For mounted views, the
+[component hooks](../../packages/n3tx-ui/docs/components.md#lifecycle) handle subscriptions.
 
 ## Runtime map
 
@@ -15,22 +16,11 @@ Start with [frontend architecture](ARCHITECTURE.md) for app setup.
 | `Router.js` | Navigation state, separate from entity state |
 | `Component.js` | HTMLElement/actor bridge |
 
-```text
-matrix singleton
-  +-- NTT (schema registry)
-  +-- Issue (runtime DynamicClass)
-  |     +-- "1", "2", ... (cached entity actors)
-  +-- Component (bridge and registered component instances)
-  +-- Router / named router instances
-  +-- remote NetworkAdapter -> HTTP or configured WebSocket
-```
-
 ## Actor and Matrix
 
-`Actor.subclass(Type, ...Mixins)` equips a type with static/instance routing and
-applies mixins exposing `apply(Type)`. Framework initialization already wires
-Component; do not repeat it in visual subclasses. Importing Matrix creates the
-root singleton; do not instantiate a second root for an app page.
+Import `{ matrix }` from `/core/Matrix.js` for the shared root. For a new actor
+type, `Actor.subclass(Type, ...Mixins)` adds class and instance routing and
+calls each mixin's `apply(Type)`. Component subclasses inherit this wiring.
 
 | Existing surface | Meaning |
 |---|---|
@@ -40,52 +30,58 @@ root singleton; do not instantiate a second root for an app page.
 | `Actor.root`, `Actor.registerRoot(actor)` | Root identity/initialization |
 | `Actor.isActor(value)` | Actor marker/instance check |
 | `matrix.dispatch(event)`, `matrix.inbox(event)` | Local routing entry |
-| `matrix.has(addr)` | First-segment membership, not remote existence |
+| `matrix.has(addr)` | Checks the first address segment against local children |
 
-Type-level send first checks local children, then its own address prefix, then
-prefixes the source and delegates to Matrix. Matrix routes known first segments
-locally and unknown targets through transport. Handler dispatch uses the message
-name: `this[tx.name](tx.data, tx)`. Runtime handlers conventionally use uppercase
-names; do not confuse that convention with lower-case domain method names.
-Missing handlers are logged/ignored, and caught handler failures are logged;
-`send()` is not an acknowledged RPC promise.
+Class `send()` checks its children and address prefix first, then prefixes the
+source and delegates to Matrix. Matrix routes registered first segments locally
+and sends other targets to [transport](TRANSPORT.md). A handler named for the
+TX receives `(data, tx)`, e.g. `UPDATE(data, tx)`. Inspect logs for handler
+failures and handle replies separately from dispatch.
 
 ## NTT registry and DynamicClass
 
 ```text
-registry entry absent -> queue attachment and request schema
-registry entry null   -> schema already in flight; queue
-registry entry class  -> attach to existing type/entity
+NTT registry entry for Issue                    NTT.has('Issue')
+  absent                                         false
+    │ first attach, schema requested
+    ↓
+  null ─── more attachments queue here           true
+    │ SCHEMA registers compatible $defs
+    ↓
+  DynamicClass (DC) → replay attachments         true
+    └─ instances === children
+         ├─ "1" → entity returned by NTT.get('Issue/1')
+         └─ "2" → another entity of the same class
 ```
 
-`SCHEMA` registers compatible `$defs`, creates the main DynamicClass when absent,
-and replays waiting callbacks/TXs. Classes contain schema accessors, method proxies,
-an instance Map, and collection handlers. Consumers initiate reads; merely loading
-a schema does not load the collection.
+Request records once the class is ready. `has()` alone cannot tell you when.
 
 | Surface | Contract |
 |---|---|
 | `NTT.get('Issue')` | Loaded DynamicClass or undefined |
 | `NTT.get('Issue/1')` | Cached entity or undefined; no network request |
 | `NTT.has(model)` | Registry membership, including a pending null entry |
-| `NTT.attach(model,callback)` | Callback when class is ready; return may be undefined while pending |
+| `NTT.attach(model,callback)` | Immediate callback/subscription if loaded, otherwise queued; returns unsubscribe only on the already-loaded path |
 | `DC.schema`, `DC.href` | Runtime schema and class-name API base |
 | `DC.instances` / `DC.children` | Same Map, keyed by string IDs |
 | `DC.call(method,data={},meta={})` | Dispatch collection TX; target starts as `/Model/_` |
-| `DC.observe('UPDATE',callback)` | Address-list changes; returns unsubscribe |
+| `DC.observe('UPDATE',callback)` | Shared-cache address-list changes; returns unsubscribe |
+| `DC.observe('ERROR',callback)` | Failed requests deliver `{data, tx}`; returns unsubscribe |
 | `entity.value`, `entity.schema`, `entity.href` | Values, schema and authoritative entity URL |
 | `entity.pull()` | Refresh entity, returns the entity immediately |
-| `entity.call(method,data={},meta={})` | Dispatch member TX; no persistence promise |
+| `entity.call(method,data={},meta={})` | Dispatch a member TX to `entity.href` |
 
-### Read the model without duplicating it
+### Observe a collection
 
-Browser-module example for a registered readable Issue model:
+In a browser module, subscribe before asking for the first page:
 
 ```javascript
 import { NTT } from '/core/NTT.js';
 
 let stopObserving;
+let active = true;
 const stopAttaching = NTT.attach('Issue', Issue => {
+  if (!active) return;
   stopObserving?.();
   console.log('Fields:', Object.keys(Issue.schema.properties));
   stopObserving = Issue.observe('UPDATE', addresses => {
@@ -94,37 +90,25 @@ const stopAttaching = NTT.attach('Issue', Issue => {
   Issue.call('READ', {limit: 20, offset: 0});
 });
 window.addEventListener('pagehide', () => {
+  active = false;
   stopObserving?.();
   stopAttaching?.();
 }, {once: true});
 ```
 
-Pending attach does not currently return a universal cancellation handle. Prefer
-component lifecycle helpers for mounted UI and guard app callbacks that outlive
-their host. `NTT.attach` readiness must not be treated as record readiness.
+The `active` guard handles a queued callback that arrives after cleanup.
 
 ## Entity identity and state
 
-`DC.href` is derived from schema `$id`'s API base and model name. Collection reads
-append `/_`; member URLs append an ID. Responses' `$id` take precedence for entity
-hrefs. `value` exposes `$schema` and `$id` for self-description.
-
-`READ` upserts cached instances and preserves object identity for existing IDs.
-Collection responses retain pagination metadata and notify all cached addresses;
-the cache is not a separate filtered-result set per list. Missing member ATTACHes
-queue until an individual READ succeeds. Failed reads must not be interpreted as
-an empty successful collection.
-
-Local hydrated child objects can be registered in related classes without changing
-their flat identity. Explicit pointer handling differs from owned collections;
-see [model relationships](../MODELS.md), not older nested-URL examples.
-
-Field setters provide limited runtime type/readOnly checks, not complete Pydantic
-validation, and do not persist automatically. For domain actions prefer
-`entity.call(methodName, payload, {inbox: '_response_'})` or `ntx-method`, rather
-than assuming generated positional proxies provide a complete typed RPC API.
-`_response_` applies recognized toggle results, updates same-entity responses, or
-pulls authoritative state for ambiguous/child responses.
+| Concern | Contract |
+|---|---|
+| URLs | `DC.href` derives from schema `$id` and model name; collection adds `/_`, member adds ID; response `$id` wins for entity href |
+| Values | `entity.value` includes `$schema` and `$id`; setters check some types and `readOnly` locally. Send a write to persist changes. |
+| Reads | Upsert existing instances in place; missing member ATTACH waits for individual READ |
+| Legacy collection | Notifies all cached addresses and stores pagination on the class |
+| Filtered collection | [List query](../../packages/n3tx-ui/docs/components.md#independent-native-list-queries) owns returned IDs/pages independently |
+| Relationships | Hydrated children keep flat identities; see [Models](../MODELS.md#references) |
+| Domain action | `entity.call(methodName, payload, {inbox: '_response_'})`; see [response handling](MESSAGE_PROTOCOL.md#writes-and-responses) |
 
 ## Observable
 
@@ -135,9 +119,8 @@ pulls authoritative state for ambiguous/child responses.
 | `observe(property,callback)` | Subscribe to a property; returns unsubscribe |
 | `notify(property,newValue,oldValue)` | Notify property observers |
 
-DynamicClass has explicit class-level signal/observe implementations in addition
-to instance Observable behavior. Unsubscribe during cleanup. Local signals are
-not a database transaction, rollback mechanism, or remote push subscription.
+DynamicClass also supports class-level `signal` and `observe`. Notifications
+reach local consumers; unsubscribe when the view closes.
 
 ## Sources
 

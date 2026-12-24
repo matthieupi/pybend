@@ -1,4 +1,4 @@
-"""File argument materialization registration."""
+"""Register exact File arguments for authorized direct and actor resolution."""
 
 from __future__ import annotations
 
@@ -9,14 +9,11 @@ from .file import File
 
 @register_materializer
 async def materialize_file(value, expected_type, *, user=None, context=None):
-    """Resolve canonical File URL strings only for File-typed parameters."""
-
+    """Resolve the canonical URL or $id and discard all inbound metadata."""
     if expected_type is not File:
         return False, value
-    if isinstance(value, File):
-        return True, value
-    if isinstance(value, str):
-        return True, await File.resolve(value, user=user)
-    if isinstance(value, dict):
-        return True, File.model_validate(value)
-    return False, value
+    return True, await File.resolve(value, user=user)
+
+
+# Changelog
+# - 2026-12-13: Reauthorize all File inputs through stored metadata.

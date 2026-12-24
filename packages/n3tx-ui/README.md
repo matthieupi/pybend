@@ -1,35 +1,26 @@
 # n3tx-ui
 
-Schema-driven Web Components, forms, widgets, themes, and the Python
-`ViewableMixin` capability. Depends on `n3tx-core` for the browser entity runtime,
-actor messaging, transport, and abstract component bridge.
+Use `n3tx-ui` to render Python models as Web Components. The package reads
+schemas and entity values through `n3tx-core`.
 
 ## Start here
 
-```bash
-pip install n3tx-ui
-# From an N3TX checkout, for package development:
-pip install -e packages/n3tx-ui
-```
-
-Use the [application tutorial](../../docs/GETTING_STARTED.md), then the
-[frontend guide](../../docs/frontend/ARCHITECTURE.md) for a complete native shell.
-`create_app(static_dir=...)` serves app overrides and installed package assets
-under one root URL namespace. Do not mount only this package at `/static/ui`:
-its JavaScript imports core files through sibling paths.
-
-Import `n3tx_ui` **before** defining models with `__ui__` or `__viewable__`.
-Importing registers the mixin and schema stage; it is not just a path helper.
-`get_static_dir()` returns this package's asset directory for integration tooling.
-Installing assets does not register browser tags: import each used component
-module, including app-specific renderers.
+1. [Install core and UI](../../README.md#installation). In the
+   [application](../../docs/GETTING_STARTED.md), `import n3tx_ui` before
+   declaring models so Python registers the mixin and schema stage in time.
+2. Pass the app's static directory to `create_app(static_dir=...)`. The browser
+   resolves UI and core imports under one URL root. For tooling,
+   `n3tx_ui.get_static_dir()` returns the UI asset directory.
+3. In the [page shell](../../docs/frontend/ARCHITECTURE.md), initialize
+   permissions and import the modules that register your tags.
 
 ```text
-n3tx-core: NTT / Actor / Matrix / Component / transport
-                              ^
-n3tx-ui:   components / Formidable / widgets / themes
-                              ^
-application: model UI hints / shell / custom renderers
+Python: import n3tx_ui
+  ├─ register mixin → eligible models gain HTML routes
+  └─ register schema stage → publish model UI hints
+                                           │
+Browser: NTT reads schema ←────────────────┘
+  └─ renderer hint selects a tag → matching module must register it
 ```
 
 ## Reference map
@@ -44,6 +35,5 @@ application: model UI hints / shell / custom renderers
 | Python capability, schema hints, HTML view routes | [ViewableMixin](docs/viewable-mixin.md) |
 | Unit and browser checks | [Frontend tests](../../tests/frontend/README.md) |
 
-UI visibility is not server enforcement. Client-side validation is partial;
-the backend validates writes. Generated HTML is not a general sanitizer for
-untrusted content. See the form and widget references for concrete limitations.
+Enforce access and validation on the backend. Review the
+[HTML input requirements](docs/formidable.md#custom-form-path) before displaying user data.

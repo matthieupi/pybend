@@ -1388,6 +1388,7 @@ describe('stable native list presentation', () => {
 });
 
 /* Changelog
+ * - 2026-11-10: Restore native READ query and focus recovery coverage.
  * - 2026-11-02: Use the heading when configured focus recovery is disconnected.
  * - 2026-11-02: Guard owned-child focus before suppression/removal while
  *   preserving native pages, external focus and visible retained drafts.

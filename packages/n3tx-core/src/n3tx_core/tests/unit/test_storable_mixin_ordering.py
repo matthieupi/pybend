@@ -89,3 +89,4 @@ def test_new_model_ordering_parameters_are_keyword_only(ordering_model):
 
 # Changelog
 # - 2026-11-02: Protect sort forwarding and legacy unordered delegation.
+# - 2026-11-10: Restore the original ordering delegation tests.

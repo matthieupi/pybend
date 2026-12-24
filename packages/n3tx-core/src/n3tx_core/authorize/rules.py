@@ -1,4 +1,11 @@
-"""Composable authorization rules with model-validated SQL predicates."""
+"""AccessRule — define model policies consumed by DefaultResolver.
+
+API: AccessRule supplies evaluation, SQL pushdown and schema serialization;
+leaf rules and logical compositions implement application access policies.
+Boundary: entrypoints supply AccessContext and enforce the resulting policy.
+Where shares the model-field compiler with native list filtering.
+Example: __access__ = {'list': AUTHENTICATED & Where(visible=True)}
+The resolver binds the caller and returns SQL plus values before paging."""
 
 from __future__ import annotations
 
@@ -185,8 +192,8 @@ class _Authenticated(AccessRule):
         return ctx.is_authenticated
 
     def sql_filter(self, ctx: AccessContext) -> Optional[Tuple[str, List[Any]]]:
-        """Preserve the existing unrestricted SQL predicate."""
-        return ("1=1", [])
+        """Match authentication checks even inside composite predicates."""
+        return ("1=1" if self.evaluate(ctx) else "1=0", [])
 
     def to_dict(self) -> Dict[str, Any]:
         """Serialize the identity requirement."""
@@ -289,7 +296,9 @@ class Where(AccessRule):
         field__gte     -> field >= value
         field__ne      -> field != value
         field__in      -> field IN (...)
-        field__contains -> literal case-sensitive substring"""
+        field__contains -> literal case-sensitive substring
+
+    Logical groups use $or for alternatives and $and for conjunctions."""
     _OPS = OPERATORS
 
     def __init__(self, **conditions):
@@ -306,8 +315,11 @@ class Where(AccessRule):
         if ctx.resource is None:
             return True
         for field, op, value in self._parse():
-            if op == 'OR':
-                if not any(Where(**branch).evaluate(ctx) for branch in value):
+            if op in ('OR', 'AND'):
+                combine = any if op == 'OR' else all
+                if not combine(
+                    Where(**branch).evaluate(ctx) for branch in value
+                ):
                     return False
                 continue
             actual = getattr(ctx.resource, field, None)
@@ -449,4 +461,7 @@ FOLLOWER = Follower()
 
 
 # Changelog
+# - 2026-11-13: Evaluate AND groups alongside existing OR groups.
 # - 2026-11-02: Share validated SQL conditions and add literal contains rules.
+# - 2026-11-10: Restore shared Where compilation and evaluation from 123d825.
+# - 2026-12-23: Restrict AUTHENTICATED SQL to identified callers.

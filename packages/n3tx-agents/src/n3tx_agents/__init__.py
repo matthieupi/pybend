@@ -9,20 +9,20 @@ Core components:
     AgentActor  — concrete model whose instances ARE agents (data, not code)
     AgentDeps   — dependency injection for Pydantic AI RunContext
     ToolSpec    — specification for a discovered tool
-    Conversation authorization and decoding live in n3tx_agents.history;
-    generic TTX storage and notes belong to the n3tx_threads package.
+    Agent       — native Matrix invocation and canonical TTX history APIs
+    CallConfig  — trusted backend execution inputs
 
 Import before declaring agent models. Importing declarations does not install
-schema or open storage. Conversation access follows the saved parent's policy;
-TTX attribution and agent provenance do not grant access."""
+storage or grant execution. Notes compose n3tx_threads.NoteMixin explicitly;
+TTX is the sole history storage model, with separate private agent policy."""
 
 from .mixin import AgentMixin
-# 0. Register opt-in mixins before AgentActor or application model declarations.
+# 0. Register agent policy before stored or application model declarations.
 from n3tx_core.models.proto_model import register_mixin
 register_mixin('__agent__', AgentMixin)
 # 1. Export declarations without installing storage or replacing native policy.
 from .actor import AgentActor
-from .agent import AgentDeps
+from .agent import Agent, AgentDeps, CallConfig, PreparedCall
 from .tool_model import AgentTool
 from .tools import ToolSpec, discover_tools, make_tool
 from .app_agent import provision_app_agent
@@ -31,15 +31,16 @@ from .app_agent import provision_app_agent
 from . import schema_ext as _schema_ext  # noqa: F401
 
 __all__ = [
-    'AgentMixin', 'AgentActor', 'AgentTool', 'AgentDeps',
+    'AgentMixin', 'AgentActor', 'AgentTool', 'Agent', 'AgentDeps',
+    'CallConfig', 'PreparedCall',
     'ToolSpec', 'discover_tools', 'make_tool',
     'provision_app_agent',
 ]
 
 
 # Changelog (Python has no block-comment syntax):
-# - 2026-11-04: Document parent-authorized conversations without capture hooks.
-# - 2026-11-02: Move thread/notes exports and registration to n3tx_threads.
+# - 2026-11-11: Retire legacy history/notes exports and __notes__ injection;
+#   export the canonical native runtime and trusted call contracts.
 # - 2026-10-31: Export Thread and TXRecord without initializing storage;
 #   retain AgentMixin registration before AgentActor declaration.
 #   Register/export opt-in NotesMixin and its explicit caller/access helpers.

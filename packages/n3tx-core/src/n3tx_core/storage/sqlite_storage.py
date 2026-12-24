@@ -1,7 +1,21 @@
-"""Native SQLite persistence, pooled connections and explicit row conversion."""
+"""SQLiteStorage — pooled SQLite persistence for registered storable models.
 
-import contextlib
+StorableMixin validates updates; SQLiteStorage binds rows and hydrates models.
+    create(model_class, data)           → saved model
+    get(model_class, id)                → model or None
+    list(model_class, limit=None, ...)  → models or a page when limited
+    update(model_class, id, data), delete(model_class, id) → None
+
+Register before use. Default auto_migrate=True reconciles existing tables.
+Authorize before calling; each CRUD write commits independently.
+
+    storage = SQLiteStorage(database='catalog.db')
+    Product.set_storage(storage)
+    storage.create_table(Product)
+    products = Product.list()"""
+
 import asyncio
+import contextlib
 import inspect
 import json
 import logging
@@ -25,6 +39,7 @@ from n3tx_core.utils.where import query_field
 from n3tx_core.models.ref import Ref, is_ref_url, local_ref_id, public_id_url
 from .abstract_storage import AbstractStorage
 from .sqlite_migration import SQLiteMigration
+from .utils import intersect_sql
 
 logger = logging.getLogger('n3tx.storage')
 
@@ -226,21 +241,29 @@ def _public_ref_list(value, target_cls):
 
 
 class SQLiteStorage(AbstractStorage):
-    """SQLite storage backend implementing AbstractStorage.
-    Delegates schema management to SQLiteMigration.
+    """Pooled SQLite persistence implementing AbstractStorage.
 
-    Uses a connection pool to avoid opening/closing a connection per operation,
-    and enables WAL mode so concurrent readers don't block on a writer. """
+    API: model CRUD, JSON/reference hydration and explicit population.
+    Boundary: SQLiteMigration owns schema projection and reconciliation.
+    auto_migrate=False creates absent tables but only validates existing ones.
+    Integration: registered models lease pooled WAL connections per operation.
+    Marked bools use native integer binding and Pydantic read validation."""
 
     def __init__(
         self, database: str = 'database.db', pool_size: int = 4,
-        reference_resolver=None,
+        reference_resolver=None, *, auto_migrate: bool = True,
     ):
-        """Initialize the database adapter and reusable connection pool."""
+        """Initialize pooled storage and the model-registration schema policy.
+
+        auto_migrate defaults to native reconciliation. False mode refuses
+        incompatible existing columns/marked constraints without repairing DDL;
+        absent model tables are still created during registration."""
         # 0. Retain schema and optional reference-resolution dependencies.
         self.database = database
         self.reference_resolver = reference_resolver
-        self._migration = SQLiteMigration(database=database)
+        self._migration = SQLiteMigration(
+            database=database, auto_migrate=auto_migrate,
+        )
         # 1. Enable persistent WAL and set each connection's busy timeout.
         # check_same_thread=False is required because FastAPI/Starlette may
         # dispatch requests across threads; our pool handles thread safety.
@@ -378,7 +401,10 @@ class SQLiteStorage(AbstractStorage):
             return conn
 
     def _put_conn(self, conn):
-        """Return a connection to the pool, or close it if the pool is full."""
+        """Discard unfinished transactions instead of pooling their locks."""
+        if conn.in_transaction:
+            conn.close()
+            return
         try:
             self._pool.put_nowait(conn)
         except queue.Full:
@@ -386,8 +412,7 @@ class SQLiteStorage(AbstractStorage):
 
     @contextlib.contextmanager
     def _connection(self):
-        """Borrow and return a pooled connection without transaction cleanup."""
-        # 0. Acquire an exclusive pool lease for this operation.
+        """Lease one connection; writers enter its SQLite context to commit."""
         conn = self._get_conn()
         try:
             yield conn
@@ -399,12 +424,12 @@ class SQLiteStorage(AbstractStorage):
     # ----------------------------------------------
 
     def create_table(self, model_class: Type[Any]):
-        """Create a native model table through the migration backend."""
+        """Create a model table, validating existing tables in false mode."""
         _validate_identifier(model_class.__tablename__)
         self._migration.create_table(model_class)
 
     def migrate_table(self, model_class: Type[Any]):
-        """Delegate explicit model schema reconciliation to migrations."""
+        """Reconcile columns or validate/create according to auto_migrate."""
         _validate_identifier(model_class.__tablename__)
         self._migration.migrate_table(model_class)
 
@@ -413,7 +438,18 @@ class SQLiteStorage(AbstractStorage):
     # ----------------------------------------------
 
     def create(self, model_class: Type[Any], data: Dict[str, Any]) -> Any:
-        """Normalize and commit one native row, then construct its model."""
+        """Insert one native row, then construct its model."""
+        with self._connection() as conn, conn:
+            identity = self.insert(conn, model_class, data)
+        data['id'] = identity
+        logger.info("Record created with ID: %s", data['id'])
+        return model_class(**data)
+
+    def insert(
+        self, conn: sqlite3.Connection, model_class: Type[Any],
+        data: Dict[str, Any],
+    ) -> int:
+        """Insert a native row without committing the caller's transaction."""
         # 0. Normalize references and select the native stored field set.
         logger.info("Creating new %s record", model_class.__name__)
         table_name = _validate_identifier(model_class.__tablename__)
@@ -449,14 +485,7 @@ class SQLiteStorage(AbstractStorage):
         insert_sql = (
             f"INSERT INTO {table_name} ({columns}) VALUES ({placeholders})"
         )
-        # 2. Commit before assigning the generated ID and constructing a model.
-        with self._connection() as conn:
-            cursor = conn.cursor()
-            cursor.execute(insert_sql, values)
-            conn.commit()
-            data['id'] = cursor.lastrowid
-        logger.info("Record created with ID: %s", data['id'])
-        return model_class(**data)
+        return conn.execute(insert_sql, values).lastrowid
 
     # ----------------------------------------------
     # LIST
@@ -495,15 +524,13 @@ class SQLiteStorage(AbstractStorage):
         filter_params = []
 
         # Optional ids filter: WHERE id IN (?, ?, ...)
-        if ids is not None and ids:
+        if ids:
             placeholders = ','.join('?' * len(ids))
-            id_clause = f"id IN ({placeholders})"
-            if sql_filter and sql_filter[0]:
-                clause = f"({sql_filter[0]}) AND {id_clause}"
-                filter_params = list(sql_filter[1] or []) + list(ids)
-                sql_filter = (clause, filter_params)
-            else:
-                sql_filter = (id_clause, list(ids))
+            selected = (f"id IN ({placeholders})", list(ids))
+            sql_filter = (
+                selected if sql_filter is None
+                else intersect_sql(sql_filter, selected)
+            )
 
         if sql_filter is not None:
             clause, params = sql_filter
@@ -830,14 +857,12 @@ class SQLiteStorage(AbstractStorage):
         # Add the id to the values for the WHERE clause
         update_sql = f"UPDATE {table_name} SET {set_clause} WHERE id = ?"
         values.append(id)
-        # 3. Commit the patch and report SQLite update failures.
-        with self._connection() as conn:
-            cursor = conn.cursor()
-            try:
-                cursor.execute(update_sql, values)
-                conn.commit()
-            except sqlite3.Error as e:
-                raise RuntimeError(f"Database update failed: {e}")
+        # 3. Apply the patch and report SQLite update failures.
+        try:
+            with self._connection() as conn, conn:
+                conn.execute(update_sql, values)
+        except sqlite3.Error as e:
+            raise RuntimeError(f"Database update failed: {e}") from e
 
     # ----------------------------------------------
     # DELETE
@@ -845,16 +870,14 @@ class SQLiteStorage(AbstractStorage):
 
     def delete(self, model_class: Type[Any], id: int):
         """Delete one native row by its local ID."""
-        # 0. Bind the requested ID and commit the deletion.
         table_name = _validate_identifier(model_class.__tablename__)
         delete_sql = f"DELETE FROM {table_name} WHERE id = ?"
-        with self._connection() as conn:
-            cursor = conn.cursor()
-            cursor.execute(delete_sql, (id,))
-            conn.commit()
+        with self._connection() as conn, conn:
+            conn.execute(delete_sql, (id,))
 
 
 # Changelog
+# - 2026-12-17: Release pending lifecycle notifications only after commit.
 # - 2026-11-02: Reject invalid pagination values before leasing a connection.
 # - 2026-10-31: Factor transaction-owned insertion and roll back failed leases;
 #   reject generic TXRecord writes and document native storage operations.
@@ -864,3 +887,10 @@ class SQLiteStorage(AbstractStorage):
 # - 2026-11-02: Validate single-field list ordering against declared and stored
 #   columns; apply native ORDER BY before paging without changing counts.
 # - 2026-11-02: Reject private, hidden and excluded ordering-field probes.
+# - 2026-11-10: Restore native ordering and pagination guards from 123d825.
+# - 2026-11-12: Add opt-in non-migrating model registration; preserve native
+#   defaults and integer Boolean round trips for marked physical columns.
+# - 2026-12-12: Share native inserts with caller-owned SQLite transactions.
+# - 2026-12-17: Compose synchronous CRUD in a private SQLite transaction.
+# - 2026-12-23: Use SQLite's transaction context per CRUD write only.
+# - 2026-12-24: Intersect selected IDs before counting and paging.

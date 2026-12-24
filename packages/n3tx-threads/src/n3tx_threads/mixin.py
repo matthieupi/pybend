@@ -1,90 +1,86 @@
-"""Parent-authorized TTX writes and reads for model-owned interaction streams.
+"""ThreadedMixin — receiver and inbox actions for a local User actor.
 
-Explicit model actions select the entry name and validate domain input. This
-plain mixin adds no fields, container, routing hook or automatic execution
-capture. Native storage remains trusted; these helpers enforce parent access."""
+MESSAGE(desc, uuid="", timestamp=0, user=None) stores one inbound message
+without forwarding and returns the receiver's Thread dictionary.
+THREADS(user=None) returns that owner's active root dictionaries, newest first.
+Compose before User and register User, Thread and Message. Ingress must
+authenticate and authorize callers; attachment and preview writes are separate.
+Example: roots = receiver.THREADS(user=trusted_caller)"""
 
-from dataclasses import replace
+from __future__ import annotations
 
-from n3tx_actors.models.actor_model import ActorModel
-from n3tx_actors.tx import TX
-from n3tx_core.authorize import (
-    AccessContext, AccessDenied, DefaultResolver,
-)
-from n3tx_core.models.ref import public_id_url
+from math import isfinite
+
+from n3tx_core.utils.decorators import expose_route
 from n3tx_core.utils.erroring import MethodError
 
-from .ttx import TTX
+from .message import Message
+from .thread import Thread
+from .ttx import _caller
 
 
 class ThreadedMixin:
-    """Share explicit entry operations using the current host's native policy.
+    """Check caller and host identity before receiving or listing DMs."""
 
-    Append requires parent update; reads require parent read. Attribution does
-    not grant entry access. A missing caller is anonymous, not an internal
-    authorization bypass. Supplied callers must come from a trusted boundary."""
+    @expose_route("/message", methods=["POST"])
+    def MESSAGE(
+        self, desc: str, uuid: str = "", timestamp: float = 0,
+        user: dict | None = None,
+    ) -> dict[str, object]:
+        """Receive once and return the receiver's Thread response.
 
-    def _entry_owner(
-        self, *, action: str, user: dict | None,
-    ) -> ActorModel:
-        """Reload the host and authorize against its current persisted state."""
-        # 0. An unsaved or deleted host cannot own an interaction stream.
-        if type(self.id) is not int or self.id <= 0:
-            raise MethodError("Entry owner is unavailable", 404)
-        owner = type(self).get(self.id)
-        if owner is None:
-            raise MethodError("Entry owner is unavailable", 404)
-        # 1. Reuse parent policy without granting access from attribution.
-        try:
-            DefaultResolver().authorize(AccessContext(
-                user=user or {}, action=action,
-                model_class=type(owner), resource=owner,
-            ))
-        except AccessDenied:
-            raise MethodError("Entry access denied", 403) from None
-        return owner
-
-    def _append_entry(self, tx: TX, *, user: dict | None) -> TTX:
-        """Save one envelope under the authorized host without changing it.
-
-        Canonical parent targeting replaces transport addressing. UUID, source
-        and timestamp survive; TTX normalizes data and strips caller metadata.
-        Inserts are not deduplicated or atomic with business effects."""
-        # 0. Check current parent update access before constructing a snapshot.
-        owner = self._entry_owner(action="update", user=user)
-        if not isinstance(tx, TX):
-            raise TypeError("Expected a TX envelope")
-        # 1. Bind the target to the host, never to a supplied payload identity.
-        snapshot = replace(
-            tx, target=public_id_url(owner.id, target_cls=type(owner)),
+        uuid/time are forwarded from wire data by the sending action. Native
+        user injection is mandatory authority, never an action-body identity.
+        Empty uuid generates a fresh identity; finite nonnegative event time
+        is retained, including zero. No deduplication or echo is performed."""
+        # 0. Validate both endpoints and envelope inputs before creating rows.
+        users, author_id, author = _caller(user)
+        if not isinstance(self, users) or users.get(self.id) is None:
+            raise MethodError("A saved local User receiver is required", 404)
+        if self.id == author_id:
+            raise MethodError("A conversation requires a different peer", 400)
+        if not isinstance(uuid, str) or (uuid and not uuid.strip()):
+            raise MethodError("Message UUID must be nonblank text", 422)
+        if (
+            type(timestamp) not in (int, float)
+            or not isfinite(timestamp) or timestamp < 0
+        ):
+            raise MethodError(
+                "Message time must be finite and nonnegative", 422,
+            )
+        fields = {"uuid": uuid} if uuid else {}
+        message = Message(
+            source=author, target=f"users/{self.id}", desc=desc,
+            timestamp=timestamp, **fields,
         )
-        return TTX.create(TTX(
-            snapshot, user_owner=(user or {}).get("user_id"),
-        ))
+        # 1. Only attachment reopens the receiver root and marks it unread.
+        root = Thread._pair(self.id, author)
+        root.ATTACH(message)
+        return Thread._stored(root.id).model_response()
 
-    def _entries(self, *, name: str, user: dict | None) -> list[TTX]:
-        """Read named host entries by timestamp, without hydration or paging.
+    @expose_route("/threads", methods=["POST"])
+    def THREADS(self, user: dict | None = None) -> list[dict[str, object]]:
+        """Return native Thread response dictionaries.
 
-        Equal timestamps have no defined relative order. The returned list is
-        unbounded; it is not a replay cursor or a concurrent snapshot."""
-        # 0. Authorize even an empty stream against the current parent record.
-        owner = self._entry_owner(action="read", user=user)
-        # 1. Scope and select the entry name before native storage reads.
-        return TTX.list(
-            where={
-                "target": public_id_url(owner.id, target_cls=type(owner)),
-                "name": name,
-            },
-            order_asc="timestamp",
+        Native ingress injects user. Owner and host target are
+        filtered in SQL; archived rows stay hidden. Results are unbounded."""
+        # 0. A caller cannot use another User host as a conversation index.
+        users, owner_id, owner = _caller(user)
+        if not isinstance(self, users) or self.id != owner_id:
+            raise MethodError("User ownership is required", 403)
+        # 1. Native selection precedes response serialization.
+        roots = Thread.list(
+            where={"target": owner, "user_owner": owner_id},
+            order_desc="timestamp",
         )
+        return [root.model_response() for root in roots]
 
 
 # Changelog (Python has no block-comment syntax).
-# - 2026-11-04: Replace manifest capture with parent-authorized TTX helpers;
-#   remove container creation, context propagation and execution interception.
-#   Rename the implementation module to mixin.py.
-# - 2026-11-02: Move execution capture into the standalone threads package.
-# - 2026-10-31: Bridge selected authenticated actions into native TX dispatch.
-# - 2026-10-31: Record arrivals only at the envelope's exact destination.
-# - 2026-10-31: Record only inbox arrivals; remove send capture and its guard.
-# - 2026-10-31: Add opt-in native TX capture without global Matrix observation.
+# - 2026-12-04: Check archived receiver roots only after an active miss.
+# - 2026-11-10: Implement receiver-only local messages and owner-scoped roots;
+#   preserve wire UUID/time and delegate cache/unread state to internal ATTACH.
+# - 2026-11-10: Parameterize dict returns for native object schema discovery.
+# - 2026-11-10: Declare lowercase receiver/list action contracts as stubs.
+# - 2026-12-23: Delegate receiver pair selection to Thread.
+# - 2026-12-23: Return saved Thread identities from User actions.

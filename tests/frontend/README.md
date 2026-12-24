@@ -1,17 +1,14 @@
 # Frontend test harness
 
-This directory owns JavaScript unit/integration tests and Playwright browser
-checks. For application development use [Getting started](../../docs/GETTING_STARTED.md)
-and the [frontend guide](../../docs/frontend/ARCHITECTURE.md), not test fixtures.
+Choose Vitest for component and message behavior under mocks. Use Playwright
+for browser navigation, computed styles and writes against a disposable app.
 
 ## Prerequisites and commands
 
-Run commands below from `tests/frontend/` in the N3TX checkout. Install the
-declared Node dependencies in your development environment before running tests;
-the scripts expect local `vitest` and `@playwright/test`. Browser suites also need
-Playwright Chromium/system libraries and an environment with the example app's
-Python dependencies. Do not install packages into another contributor's shared
-Python environment without coordination.
+Run npm commands in N3TX `tests/frontend/`. In an approved environment,
+install the locked dependencies with `npm ci`. Browser suites also require
+`npx playwright install chromium`, Chromium system libraries and the example
+app's Python dependencies in the [selected interpreter](#browser-isolation).
 
 | Command | Scope |
 |---|---|
@@ -19,14 +16,13 @@ Python environment without coordination.
 | `npm run test:watch` | Vitest watch mode |
 | `npm run test:integration` | Mocked integration tests only |
 | `npm run test:coverage` | Coverage; may require the matching Vitest coverage provider |
-| `npm run test:e2e` | Default: worker-isolated parallel core lane |
-| `npm run test:e2e:parallel` | Explicit parallel core lane |
-| `npm run test:e2e:serial` | Legacy one-worker shared core server |
+| `npm run test:e2e` or `npm run test:e2e:parallel` | Parallel core suite with isolated workers |
+| `npm run test:e2e:serial` | One worker with a shared core server |
 | `npm run test:e2e:fast` | Parallel read-only/default UI smoke selection |
 | `npm run test:e2e:veille` | Veille app-specific browser lane |
 | `npm run test:all` | Unit tests, then parallel core browser suite |
 
-Focused checks:
+Target the files affected by a change:
 
 ```bash
 npm test -- tests/integration/schema-bootstrap.test.js
@@ -35,27 +31,14 @@ npm test -- tests/utils/theme.test.js tests/components/ntx-theme-button.test.js
 npm run test:e2e:serial -- tests/e2e/route-grammar-smoke.spec.js
 ```
 
-From the **repository root**, `python3 scripts/test-frontend.py --help` describes
-the aggregate runner. It can run unit, core, Grants, Veille and performance lanes;
-those are distinct environments, not interchangeable coverage.
+From the repository root, `python3 scripts/test-frontend.py --help` lists the
+aggregate runner's unit, core, Grants, Veille and performance lanes.
 
 ## Unit/integration architecture
 
-```text
-tests/*.test.js -> Vitest aliases -> package static source trees
-                         |
-                     jsdom + setup mocks
-```
-
-[`vitest.config.js`](vitest.config.js) aliases the combined static namespace to
-core/UI/agent source trees. Tests import paths like `../../core/NTT.js`; these
-are test aliases, not directories to copy into an application.
-
-[`tests/setup.js`](tests/setup.js) supplies mocked fetch, localStorage, WebSocket,
-ResizeObserver and cleanup. Integration tests here generally exercise runtime
-composition **with mocked networking**, not a running backend. Setup catches
-leaked unhandled rejections and raises them after the test; stale comments saying
-they are ignored should not be treated as behavior.
+[`vitest.config.js`](vitest.config.js) resolves imports such as `../../core/NTT.js`
+to package sources. [`tests/setup.js`](tests/setup.js) mocks fetch, storage,
+WebSocket and ResizeObserver in jsdom and detects unhandled rejections.
 
 | Test area | Best use |
 |---|---|
@@ -67,56 +50,50 @@ they are ignored should not be treated as behavior.
 | `tests/integration/` | Schema/entity/component interactions and message flows |
 | `tests/utils/` | Permissions presentation, themes and helpers |
 
-Use actual custom-element instances when methods touch private fields. Flush the
-relevant microtasks/animation frames using existing integration helpers. Reset
-singleton/module state carefully; also remove DOM nodes and unsubscribe listeners.
-Do not convert a backend policy test into a mocked `canAction() => true` assertion.
+Instantiate real elements for private-field methods. Flush microtasks and
+animation frames with the suite helpers, then remove elements, release
+subscriptions and reset singletons.
 
 ## Browser isolation
 
+| Lane | Server/data ownership |
+|---|---|
+| Parallel/default | [Fixture](tests/e2e/fixtures/parallel.js) starts one app/temp SQLite DB per `parallelIndex`, ports 5100+; stops/removes them at teardown |
+| Serial | [Launcher](tests/e2e/start-e2e-app.js) seeds one shared temp DB/server on port 5000; marker/PID files support global teardown |
+| Fast | Same shared server, smoke selection parallelized across files |
+| Grants / Veille / performance | App-specific configurations; Veille launcher sets `N3TX_CHAT_LLM=test` |
+
 ```text
-parallel config -> fixture worker 0 -> seeded temp DB + server :5100
-                -> fixture worker 1 -> seeded temp DB + server :5101
-serial config   -> launcher -> seeded temp DB + server :5000
+Default parallel fixture                 Shared launcher
+worker 0 → :5100 → temp DB A             serial: one worker ─┐
+worker 1 → :5101 → temp DB B             fast: many files ───┴→ :5000 → one DB
+          per worker, not per test                      per shared run
 ```
 
-- [`fixtures/parallel.js`](tests/e2e/fixtures/parallel.js) starts one core app per
-  worker using `parallelIndex`; each gets its own temp SQLite DB and port.
-  It stops the child and removes the temp directory on teardown.
-- Specs supporting this lane import `test`/`expect` from that fixture. Importing
-  plain Playwright `test` bypasses the worker-server fixture.
-- Parallel workers default to 2. Set `N3TX_E2E_PARALLEL_WORKERS` and
-  `N3TX_E2E_PARALLEL_BASE_PORT` to tune concurrency/ports.
-- Serial and fast lanes use [`start-e2e-app.js`](tests/e2e/start-e2e-app.js).
-  Seeding happens in the server command, not globalSetup, because Playwright can
-  start its web server first. Marker/PID files support global teardown.
-- `N3TX_E2E_REUSE_SERVER=1` permits reuse in the shared lane. Avoid it for mutation
-  verification unless you deliberately accept the existing server/data state.
-- Grants, Veille and performance use app-specific configs. Veille's launcher
-  sets `N3TX_CHAT_LLM=test`; browser tests must not make paid provider calls.
+For parallel specs in `tests/e2e/`, import the fixture so each worker uses
+its assigned server:
 
-[`paths.js`](tests/e2e/paths.js) derives the repository root from its own location.
-Only unusual wrapped/symlinked layouts need `N3TX_REPO_ROOT`. Python selection is:
-active `$VIRTUAL_ENV/bin/python`, repo `.venv-e2e/bin/python`, repo `.venv/bin/python`,
-then `python3`. Existence is checked, not dependency completeness. The launcher
-injects source-tree `PYTHONPATH`; that does not install Python dependencies.
+```javascript
+import { test, expect } from './fixtures/parallel.js';
+```
+
+`N3TX_E2E_PARALLEL_WORKERS` defaults to 2. Each worker uses
+`N3TX_E2E_PARALLEL_BASE_PORT` (default 5100) plus `parallelIndex`.
+In shared suites `N3TX_E2E_REUSE_SERVER=1` reuses existing data. Leave it
+unset for mutation checks. Never target live storage or paid providers.
+
+[`paths.js`](tests/e2e/paths.js) derives the repo root (`N3TX_REPO_ROOT` overrides).
+The launcher selects the first available Python: `$VIRTUAL_ENV/bin/python`,
+repo `.venv-e2e/bin/python`, repo `.venv/bin/python`, then `python3`.
+It adds package source trees to `PYTHONPATH`.
 
 ## Readiness, artifacts and limits
 
-Use [`fixtures/ui.js`](tests/e2e/fixtures/ui.js) helpers such as `gotoApp`,
-`reloadApp`, `waitForTopbar`, `waitForProductList` and `waitForRouterItem`.
-Wait for the specific Shadow DOM/stream state rather than fixed sleeps or generic
-`networkidle`. Keep browser coverage for auth/session, history, real networking,
-computed CSS, viewport layout and database mutations. Static DOM structure usually
-belongs in Vitest.
+Open the app with [`gotoApp` or `reloadApp`](tests/e2e/fixtures/ui.js).
+Wait for the view with `waitForTopbar`, `waitForProductList` or `waitForRouterItem`,
+then wait for the shadow content or stream event under test.
 
-Playwright retains failure screenshots/video and retry traces according to its
-config; default test artifacts may appear under `test-results/`. Vitest may write
-cache/coverage files. Aggregate runner reporting and performance traces have
-additional output paths—inspect `--help` and configs before a restricted-scope
-run. Never point the harness at live application storage.
-
-Report the exact command and result. A dependency error is **not** a failing
-application test; a listed test is **not** an executed test. Unit green does not
-prove mobile layout, backend enforcement, SSE chunk-boundary correctness, or
-HTTP/WebSocket parity.
+Playwright writes failure screenshots/video and first-retry traces under
+`test-results/`; Vitest may write cache/coverage. Aggregate/performance lanes have
+additional configured output paths. Record the command, result and any blocked
+checks. Verify backend policy and each enabled transport through its real entrypoint.

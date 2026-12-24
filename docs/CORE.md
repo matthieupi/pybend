@@ -1,68 +1,57 @@
 # N3TX Core
 
-Core turns model declarations into schema, storage operations and direct HTTP
-routes. It also ships the non-visual JavaScript entity/messaging runtime.
-Visual components belong to `n3tx-ui`; Python actor messaging belongs to
-`n3tx-actors`.
+To trace a generated endpoint, find its model declaration first. The same
+declaration feeds the Python backend and the JavaScript entity runtime.
 
 ## Schema-Driven Development
 
-| Declare | Derived behavior | Application responsibility |
-|---|---|---|
-| Pydantic fields and validators | Input validation and property schema | Domain constraints and migration review |
-| `__storable__`, `__tablename__` | StorableMixin and generated CRUD after registration | Storage choice and registration |
-| `__access__` | Policy metadata and route/handler checks | Explicit policy and denied-access tests |
-| `@expose_route` | Method schema and HTTP action | Domain logic, validation and side effects |
-| `__ui__` with UI imported first | Viewable capability and rendering hints | Presentation customization, not duplicate schemas |
-| `list[T]` | Ordered local relationship IDs and hydrated responses | Child lifecycle and access design |
-| `Ref[T]` | Typed HTTP(S) identity URL | Explicit dereference and remote trust |
+| Declare | Derived contract |
+|---|---|
+| Fields and validators | Input validation and property schema |
+| `__storable__`, `__tablename__` | Storage capability and CRUD after registration |
+| `__access__` | Policy metadata and entrypoint checks |
+| `@expose_route` | Method schema and HTTP action |
+| `list[T]`, `Ref[T]` | [Relationships and URL pointers](MODELS.md#references) |
+| `__ui__` with UI imported first | View capability and rendering hints |
 
 ## Schema as Universal Contract
 
+For the [tutorial](GETTING_STARTED.md), compare the class, the collection and
+one saved instance:
+
+| Python | Direct HTTP | Inspect |
+|---|---|---|
+| `Issue.schema()` | `GET /Issue` | `properties`, `methods.resolve`, policy and UI hints |
+| `Issue.list()` | `GET /issues` | Collection shape; HTTP applies list policy |
+| `issue.model_response()` | `GET /Issue/1` | Saved fields, `$schema`, `$id` and child identities |
+
+The HTTP examples assume an authorized owner and issue 1. Trusted Python
+calls bypass [route authorization](AUTHORIZATION.md#architecture).
+
 ```text
-Model.schema() -> properties + methods + access + ui + $defs
-                                      |
-                                      v
-                     runtime entity classes -> native forms/components
-Model.model_response() -> fields + $schema + $id
+GET /issues/1 → Issue.get(1) → check read → issue.model_response()
+                    ↑
+Python caller ──────┘  receives the model directly; caller must check access
 ```
-
-The schema carries validation and presentation information. It does not execute
-authorization in a client. Read the [enforcement matrix](AUTHORIZATION.md#architecture)
-before relying on a policy across different entrypoints.
-
-## Key Patterns
-
-Use generated CRUD for ordinary changes. A custom action belongs on the model
-when it expresses domain behavior beyond a field edit. Neither an action nor a
-complete-object save makes concurrent writes atomic.
-
-Local objects and URL pointers are separate primitives. The first injection of
-StorableMixin rewrites some bare scalar annotations; see the exact
-[relationship contract](MODELS.md#references) before choosing a scalar field.
 
 ## Directory Structure
 
-Implementation lives in `packages/n3tx-core/src/n3tx_core/`:
+Under `packages/n3tx-core/src/n3tx_core/`:
 
-| Directory/file | Responsibility |
+| Path | Look here for |
 |---|---|
-| `app.py`, `config.py` | Construction and process configuration |
-| `models/` | ProtoModel, StorableMixin, BaseUser, schema/dump pipelines, refs |
-| `api/` | FastAPI routes, identity middleware, static serving, discovery |
-| `storage/` | Storage interface, SQLite and migrations |
-| `authorize/` | Model-independent rules, JWT and resolver APIs |
-| `utils/`, `widgets/` | Registration, introspection, decorators and field extensions |
+| `app.py`, `config.py` | Construction and configuration |
+| `models/` | Model, schema/dump, reference and storage capabilities |
+| `api/` | HTTP, identity middleware, static serving, discovery |
+| `storage/`, `authorize/` | Persistence/migrations and access rules |
+| `utils/`, `widgets/` | Registration, introspection and field extensions |
 | `static/` | JavaScript runtime and transport |
 
 ## Running
 
-Follow the [tutorial](GETTING_STARTED.md), not a framework-internal `main.py`.
-For checked-in applications see [Examples](EXAMPLES.md).
+[Start a catalog API](../packages/n3tx-core/README.md#quick-start) ·
+[Compare example applications](EXAMPLES.md)
 
 ## Testing
 
-The [root README](../README.md#testing) gives suite commands. Mechanism references:
-[bootstrap](../packages/n3tx-core/docs/app-bootstrap.md),
-[storage](../packages/n3tx-core/docs/storage.md),
-[schema pipeline](../packages/n3tx-core/docs/schema-pipeline.md).
+[Backend and frontend commands](../AGENTS.md#tests).

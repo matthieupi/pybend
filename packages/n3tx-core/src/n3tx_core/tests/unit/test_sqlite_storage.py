@@ -1,4 +1,8 @@
-"""Tests for storage/sqlite_storage.py — SQLite storage backend."""
+"""test_sqlite_storage — exercise native CRUD through pytest fixtures.
+
+storage(tmp_db) supplies SQLiteStorage to synthetic models for reference,
+migration and failed-write checks. Use only disposable databases, no network.
+Run pytest -q test_sqlite_storage.py::TestCRUDFlow for write recovery."""
 
 import os
 import sqlite3
@@ -15,8 +19,8 @@ from n3tx_core.models.ref import Ref
 from n3tx_core.utils.populate import PopulateSpec
 from n3tx_core.widgets import UrlField
 
+# 0. Prepare disposable storage and synthetic model fixtures.
 pytestmark = pytest.mark.unit
-
 
 
 @pytest.fixture
@@ -34,7 +38,10 @@ def storage(tmp_db):
 
 def _make_model(tablename, storage_backend):
     """Helper to create a simple storable model and set up its table."""
+
     class M(ProtoModel):
+        """Store a synthetic name and numeric value."""
+
         __tablename__: ClassVar[str] = tablename
         __storable__: ClassVar[bool] = True
         name: str = Field(default='')
@@ -45,29 +52,39 @@ def _make_model(tablename, storage_backend):
 
 
 class FakeReferenceResolver:
+    """Resolve synthetic references and record calls without network I/O."""
+
     def __init__(self, responses):
+        """Retain canned responses and initialize the call history."""
         self.responses = responses
         self.calls = []
 
     def resolve(self, ref, *, target_cls=None, user=None, context=None):
+        """Record a resolution request and return its canned response."""
         self.calls.append((ref, target_cls, context))
         return self.responses.get(ref)
 
 
 class TestSQLiteStorageInit:
+    """Check database selection at construction."""
+    # 1. Check storage construction and ordinary CRUD behavior.
 
     def test_init_default(self):
+        """Accept the in-memory database selector."""
         s = SQLiteStorage(database=':memory:')
         assert s.database == ':memory:'
 
     def test_init_custom_path(self, tmp_db):
+        """Retain an explicit database file path."""
         s = SQLiteStorage(database=tmp_db)
         assert s.database == tmp_db
 
 
 class TestCreate:
+    """Check insertion and persistence of native and reference fields."""
 
     def test_simple_create(self, storage, tmp_db):
+        """Return the inserted row with its assigned identity."""
         M = _make_model('test_create1', storage)
         result = storage.create(M, {'name': 'hello', 'value': 42})
         assert result.id == 1
@@ -75,23 +92,31 @@ class TestCreate:
         assert result.value == 42
 
     def test_auto_increment_id(self, storage, tmp_db):
+        """Assign consecutive identities to successive inserts."""
         M = _make_model('test_create2', storage)
         r1 = storage.create(M, {'name': 'first', 'value': 1})
         r2 = storage.create(M, {'name': 'second', 'value': 2})
         assert r2.id == r1.id + 1
 
     def test_empty_fields(self, storage, tmp_db):
+        """Persist empty strings and zero values."""
         M = _make_model('test_create3', storage)
         result = storage.create(M, {'name': '', 'value': 0})
         assert result.id == 1
 
     def test_ref_stores_and_returns_absolute_url(self, storage, tmp_db):
+        """Preserve a scalar reference URL on insert and read."""
+
         class File(ProtoModel):
+            """Identify the scalar reference target."""
+
             __tablename__: ClassVar[str] = 'test_ref_files'
             __storable__: ClassVar[bool] = True
             name: str = Field(default='')
 
         class Job(ProtoModel):
+            """Store a nullable scalar file reference."""
+
             __tablename__: ClassVar[str] = 'test_ref_jobs'
             __storable__: ClassVar[bool] = True
             file: Ref[File] | None = Field(default=None)
@@ -105,19 +130,27 @@ class TestCreate:
         created = storage.create(Job, {'file': ref})
         assert created.file == ref
 
-        row = sqlite3.connect(tmp_db).execute('SELECT file FROM test_ref_jobs').fetchone()
+        row = sqlite3.connect(tmp_db).execute(
+            'SELECT file FROM test_ref_jobs',
+        ).fetchone()
         assert row[0] == ref
 
         fetched = storage.get(Job, created.id)
         assert fetched.file == ref
 
     def test_ref_list_stores_json_absolute_urls(self, storage, tmp_db):
+        """Persist reference lists as JSON arrays of absolute URLs."""
+
         class File(ProtoModel):
+            """Identify the reference-list target."""
+
             __tablename__: ClassVar[str] = 'test_ref_list_files'
             __storable__: ClassVar[bool] = True
             name: str = Field(default='')
 
         class Job(ProtoModel):
+            """Store a list of file references."""
+
             __tablename__: ClassVar[str] = 'test_ref_list_jobs'
             __storable__: ClassVar[bool] = True
             files: list[Ref[File]] = Field(default=[])
@@ -131,19 +164,29 @@ class TestCreate:
         created = storage.create(Job, {'files': refs})
         assert created.files == refs
 
-        row = sqlite3.connect(tmp_db).execute('SELECT files FROM test_ref_list_jobs').fetchone()
+        row = sqlite3.connect(tmp_db).execute(
+            'SELECT files FROM test_ref_list_jobs',
+        ).fetchone()
         assert row[0] == '["http://storage:7100/File/file-12"]'
 
         fetched = storage.get(Job, created.id)
         assert fetched.files == refs
 
-    def test_explicit_ref_accepts_unconfigured_absolute_url(self, storage, tmp_db):
+    def test_explicit_ref_accepts_unconfigured_absolute_url(
+        self, storage, tmp_db,
+    ):
+        """Accept an explicit external URL without a configured resolver."""
+
         class File(ProtoModel):
+            """Identify the external reference target."""
+
             __tablename__: ClassVar[str] = 'test_external_ref_files'
             __storable__: ClassVar[bool] = True
             name: str = Field(default='')
 
         class Job(ProtoModel):
+            """Store an external file reference."""
+
             __tablename__: ClassVar[str] = 'test_external_ref_jobs'
             __storable__: ClassVar[bool] = True
             file: Ref[File] | None = Field(default=None)
@@ -156,13 +199,21 @@ class TestCreate:
         ref = 'https://external.example.com/File/file-1'
         assert storage.create(Job, {'file': ref}).file == ref
 
-    def test_ref_list_populate_without_resolver_preserves_parent_read(self, storage, tmp_db):
+    def test_ref_list_populate_without_resolver_preserves_parent_read(
+        self, storage, tmp_db,
+    ):
+        """Keep the parent readable when remote population is unavailable."""
+
         class File(ProtoModel):
+            """Identify a remote target with no resolver."""
+
             __tablename__: ClassVar[str] = 'test_ref_list_no_resolver_files'
             __storable__: ClassVar[bool] = True
             name: str = Field(default='')
 
         class Job(ProtoModel):
+            """Store references whose population may fail."""
+
             __tablename__: ClassVar[str] = 'test_ref_list_no_resolver_jobs'
             __storable__: ClassVar[bool] = True
             files: list[Ref[File]] = Field(default=[])
@@ -185,12 +236,18 @@ class TestCreate:
         assert populated['errors'][0]['ref'] == ref
 
     def test_ref_list_populate_uses_injected_resolver(self, storage, tmp_db):
+        """Populate a reference list through the configured resolver."""
+
         class File(ProtoModel):
+            """Identify the resolved reference-list target."""
+
             __tablename__: ClassVar[str] = 'test_ref_list_resolver_files'
             __storable__: ClassVar[bool] = True
             name: str = Field(default='')
 
         class Job(ProtoModel):
+            """Store the reference list to populate."""
+
             __tablename__: ClassVar[str] = 'test_ref_list_resolver_jobs'
             __storable__: ClassVar[bool] = True
             files: list[Ref[File]] = Field(default=[])
@@ -219,13 +276,21 @@ class TestCreate:
         finally:
             storage.set_reference_resolver(None)
 
-    def test_single_remote_ref_populate_uses_injected_resolver(self, storage, tmp_db):
+    def test_single_remote_ref_populate_uses_injected_resolver(
+        self, storage, tmp_db,
+    ):
+        """Populate a scalar remote reference with the injected resolver."""
+
         class File(ProtoModel):
+            """Identify the resolved scalar target."""
+
             __tablename__: ClassVar[str] = 'test_single_ref_resolver_files'
             __storable__: ClassVar[bool] = True
             name: str = Field(default='')
 
         class Job(ProtoModel):
+            """Store the scalar reference to populate."""
+
             __tablename__: ClassVar[str] = 'test_single_ref_resolver_jobs'
             __storable__: ClassVar[bool] = True
             file: Ref[File] | None = Field(default=None)
@@ -256,13 +321,16 @@ class TestCreate:
 
 
 class TestList:
+    """Check filtering and pagination of stored rows."""
 
     def test_empty_table(self, storage, tmp_db):
+        """Return an empty list when no rows exist."""
         M = _make_model('test_list1', storage)
         result = storage.list(M)
         assert result == []
 
     def test_returns_all(self, storage, tmp_db):
+        """Return every row when no filter or limit is supplied."""
         M = _make_model('test_list2', storage)
         storage.create(M, {'name': 'a', 'value': 1})
         storage.create(M, {'name': 'b', 'value': 2})
@@ -270,6 +338,7 @@ class TestList:
         assert len(result) == 2
 
     def test_with_filter(self, storage, tmp_db):
+        """Apply a parameterized SQL filter to the result set."""
         M = _make_model('test_list3', storage)
         storage.create(M, {'name': 'a', 'value': 1})
         storage.create(M, {'name': 'b', 'value': 2})
@@ -278,6 +347,7 @@ class TestList:
         assert result[0].name == 'a'
 
     def test_pagination(self, storage, tmp_db):
+        """Return a bounded page with total and continuation metadata."""
         M = _make_model('test_list4', storage)
         for i in range(5):
             storage.create(M, {'name': f'item_{i}', 'value': i})
@@ -288,6 +358,7 @@ class TestList:
         assert result['meta']['has_more'] is True
 
     def test_pagination_offset(self, storage, tmp_db):
+        """Apply the offset and report the final partial page."""
         M = _make_model('test_list5', storage)
         for i in range(5):
             storage.create(M, {'name': f'item_{i}', 'value': i})
@@ -296,6 +367,7 @@ class TestList:
         assert result['meta']['has_more'] is False
 
     def test_no_pagination(self, storage, tmp_db):
+        """Return an ordinary list when pagination is omitted."""
         M = _make_model('test_list6', storage)
         storage.create(M, {'name': 'a', 'value': 1})
         result = storage.list(M)
@@ -304,8 +376,10 @@ class TestList:
 
 
 class TestGet:
+    """Check member reads and ordered local child hydration."""
 
     def test_existing_record(self, storage, tmp_db):
+        """Read the stored values for an existing identity."""
         M = _make_model('test_get1', storage)
         created = storage.create(M, {'name': 'hello', 'value': 42})
         result = storage.get(M, created.id)
@@ -313,11 +387,13 @@ class TestGet:
         assert result.value == 42
 
     def test_nonexistent(self, storage, tmp_db):
+        """Return None when the requested identity is absent."""
         M = _make_model('test_get2', storage)
         result = storage.get(M, 999)
         assert result is None
 
     def test_as_dict(self, storage, tmp_db):
+        """Return raw stored data when dictionary output is requested."""
         M = _make_model('test_get3', storage)
         created = storage.create(M, {'name': 'test', 'value': 10})
         result = storage.get(M, created.id, as_dict=True)
@@ -325,12 +401,18 @@ class TestGet:
         assert result['name'] == 'test'
 
     def test_model_list_field_hydrates_ordered_children(self, storage, tmp_db):
+        """Hydrate saved child models in their persisted list order."""
+
         class Child(ProtoModel):
+            """Represent a saved child in an ordered list."""
+
             __tablename__: ClassVar[str] = 'test_model_list_children'
             __storable__: ClassVar[bool] = True
             name: str = Field(default='')
 
         class Parent(ProtoModel):
+            """Store the ordered local child collection."""
+
             __tablename__: ClassVar[str] = 'test_model_list_parents'
             __storable__: ClassVar[bool] = True
             name: str = Field(default='')
@@ -359,13 +441,21 @@ class TestGet:
         assert [child.name for child in fetched.children] == ['second', 'first']
         assert all(isinstance(child, Child) for child in fetched.children)
 
-    def test_model_list_field_preserves_inline_child_payloads(self, storage, tmp_db):
+    def test_model_list_field_preserves_inline_child_payloads(
+        self, storage, tmp_db,
+    ):
+        """Keep inline child values when constructing an unsaved parent."""
+
         class Child(ProtoModel):
+            """Represent an inline child payload."""
+
             __tablename__: ClassVar[str] = 'test_model_list_inline_children'
             __storable__: ClassVar[bool] = True
             name: str = Field(default='')
 
         class Parent(ProtoModel):
+            """Accept inline children without saving them."""
+
             __tablename__: ClassVar[str] = 'test_model_list_inline_parents'
             __storable__: ClassVar[bool] = True
             children: list[Child] = Field(default=[])
@@ -376,13 +466,21 @@ class TestGet:
         assert isinstance(parent.children[0], Child)
         assert parent.children[0].name == 'inline'
 
-    def test_model_list_field_skips_missing_children_and_preserves_order(self, storage, tmp_db):
+    def test_model_list_field_skips_missing_children_and_preserves_order(
+        self, storage, tmp_db,
+    ):
+        """Skip absent child rows without reordering surviving children."""
+
         class Child(ProtoModel):
+            """Represent a potentially missing local child."""
+
             __tablename__: ClassVar[str] = 'test_model_list_missing_children'
             __storable__: ClassVar[bool] = True
             name: str = Field(default='')
 
         class Parent(ProtoModel):
+            """Store child IDs including an absent row."""
+
             __tablename__: ClassVar[str] = 'test_model_list_missing_parents'
             __storable__: ClassVar[bool] = True
             name: str = Field(default='')
@@ -404,12 +502,18 @@ class TestGet:
         assert [child.id for child in fetched.children] == [second.id, first.id]
 
     def test_model_list_field_rejects_non_local_refs(self, storage, tmp_db):
+        """Reject remote references in a local model collection."""
+
         class Child(ProtoModel):
+            """Identify the required local child type."""
+
             __tablename__: ClassVar[str] = 'test_model_list_reject_children'
             __storable__: ClassVar[bool] = True
             name: str = Field(default='')
 
         class Parent(ProtoModel):
+            """Require local child collection values."""
+
             __tablename__: ClassVar[str] = 'test_model_list_reject_parents'
             __storable__: ClassVar[bool] = True
             children: list[Child] = Field(default=[])
@@ -419,16 +523,24 @@ class TestGet:
         storage.create_table(Child)
         storage.create_table(Parent)
 
-        with pytest.raises(ValueError, match='Invalid non-local relationship value'):
+        with pytest.raises(
+            ValueError, match='Invalid non-local relationship value',
+        ):
             storage.create(Parent, {'children': ['n3tx://remote/Child/1']})
 
-        with pytest.raises(ValueError, match='Invalid non-local relationship value'):
-            storage.create(Parent, {'children': ['https://example.com/Child/1']})
+        with pytest.raises(
+            ValueError, match='Invalid non-local relationship value',
+        ):
+            storage.create(
+                Parent, {'children': ['https://example.com/Child/1']},
+            )
 
 
 class TestUpdate:
+    """Check supplied-field updates and empty-patch rejection."""
 
     def test_partial_update(self, storage, tmp_db):
+        """Update supplied fields while preserving omitted values."""
         M = _make_model('test_update1', storage)
         created = storage.create(M, {'name': 'original', 'value': 1})
         storage.update(M, created.id, {'name': 'updated'})
@@ -437,6 +549,7 @@ class TestUpdate:
         assert result.value == 1  # unchanged
 
     def test_empty_data_raises(self, storage, tmp_db):
+        """Reject an update without any valid supplied fields."""
         M = _make_model('test_update2', storage)
         created = storage.create(M, {'name': 'test', 'value': 1})
         with pytest.raises(ValueError, match="No valid fields"):
@@ -444,8 +557,10 @@ class TestUpdate:
 
 
 class TestDelete:
+    """Check deletion of existing and absent identities."""
 
     def test_delete_existing(self, storage, tmp_db):
+        """Remove the requested stored row."""
         M = _make_model('test_delete1', storage)
         created = storage.create(M, {'name': 'test', 'value': 1})
         storage.delete(M, created.id)
@@ -453,23 +568,31 @@ class TestDelete:
         assert result is None
 
     def test_delete_nonexistent(self, storage, tmp_db):
+        """Allow deletion of an identity that does not exist."""
         M = _make_model('test_delete2', storage)
         # Should not raise
         storage.delete(M, 999)
 
 
 class TestCreateTable:
+    """Check table creation from model declarations."""
+    # 2. Check schema creation and migration.
 
     def test_creates_table(self, storage, tmp_db):
+        """Create the model's declared table in SQLite."""
         M = _make_model('test_ct1', storage)
         conn = sqlite3.connect(tmp_db)
         cursor = conn.cursor()
-        cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='test_ct1'")
+        cursor.execute(
+            "SELECT name FROM sqlite_master "
+            "WHERE type='table' AND name='test_ct1'"
+        )
         result = cursor.fetchone()
         conn.close()
         assert result is not None
 
     def test_has_id_column(self, storage, tmp_db):
+        """Include the identity column in a new table."""
         M = _make_model('test_ct2', storage)
         conn = sqlite3.connect(tmp_db)
         cursor = conn.cursor()
@@ -479,6 +602,7 @@ class TestCreateTable:
         assert 'id' in columns
 
     def test_has_model_columns(self, storage, tmp_db):
+        """Include each declared persistent model field."""
         M = _make_model('test_ct3', storage)
         conn = sqlite3.connect(tmp_db)
         cursor = conn.cursor()
@@ -490,12 +614,16 @@ class TestCreateTable:
 
 
 class TestMigrateTable:
+    """Check additive migration of a registered model table."""
 
     def test_adds_missing_column(self, storage, tmp_db):
+        """Add a newly declared field to the existing table."""
         # Create a model and table
         M = _make_model('test_mt1', storage)
         # Extend model with a new field
         class M2(ProtoModel):
+            """Extend the stored model with one additional column."""
+
             __tablename__: ClassVar[str] = 'test_mt1'
             __storable__: ClassVar[bool] = True
             name: str = Field(default='')
@@ -513,8 +641,39 @@ class TestMigrateTable:
 
 
 class TestCRUDFlow:
+    """Check ordinary CRUD persistence and failed-write recovery."""
+    # 3. Check write recovery and non-native field coercion.
+
+    def test_failed_update_rolls_back_and_releases_connection(
+        self, storage, tmp_db,
+    ):
+        """Roll back a failed statement before reusing its pooled lease."""
+        # 0. FAIL preserves the SQL update unless the write is rolled back.
+        M = _make_model('test_rollback', storage)
+        original = storage.create(M, {'name': 'original', 'value': 1})
+        reader = SQLiteStorage(database=tmp_db)
+        with storage._connection() as conn, conn:
+            conn.execute("""
+                CREATE TRIGGER fail_update AFTER UPDATE ON test_rollback
+                WHEN NEW.name = 'changed'
+                BEGIN
+                    SELECT RAISE(FAIL, 'synthetic update failure');
+                END
+            """)
+        # 1. An ordinary failed update must leave no unfinished lease.
+        with pytest.raises(RuntimeError, match='synthetic update failure'):
+            storage.update(M, original.id, {'name': 'changed'})
+        assert storage._pool.qsize() == 1
+        with storage._connection() as conn:
+            assert not conn.in_transaction
+        assert storage.get(M, original.id).name == 'original'
+        assert reader.get(M, original.id).name == 'original'
+        # 2. A later successful write must commit for an independent reader.
+        storage.update(M, original.id, {'name': 'recovered'})
+        assert reader.get(M, original.id).name == 'recovered'
 
     def test_full_flow(self, storage, tmp_db):
+        """Persist each ordinary CRUD operation independently."""
         M = _make_model('test_crud', storage)
         # Create
         created = storage.create(M, {'name': 'test', 'value': 1})
@@ -534,12 +693,14 @@ class TestCRUDFlow:
 
 
 class TestPydanticTypeCoercion:
-    """Non-native Pydantic types (AnyHttpUrl, etc.) must be coerced to str
-    before binding to SQLite parameters."""
+    """Coerce non-native Pydantic values before binding SQLite parameters."""
 
     def test_create_with_anyhttpurl(self, storage, tmp_db):
-        """AnyHttpUrl field should be stored as TEXT, not rejected by sqlite3."""
+        """Store an AnyHttpUrl field as SQLite text."""
+
         class M(ProtoModel):
+            """Store a URL field for the insert coercion check."""
+
             __tablename__: ClassVar[str] = 'tc_create'
             __storable__: ClassVar[bool] = True
             name: str = Field(default='')
@@ -556,8 +717,11 @@ class TestPydanticTypeCoercion:
         assert 'example.com' in str(fetched.url)
 
     def test_update_with_anyhttpurl(self, storage, tmp_db):
-        """AnyHttpUrl field should be updatable without sqlite3 binding error."""
+        """Update an AnyHttpUrl field without a SQLite binding error."""
+
         class M(ProtoModel):
+            """Store a URL field for the update coercion check."""
+
             __tablename__: ClassVar[str] = 'tc_update'
             __storable__: ClassVar[bool] = True
             name: str = Field(default='')
@@ -577,7 +741,10 @@ class TestPydanticTypeCoercion:
 
     def test_roundtrip_preserves_url(self, storage, tmp_db):
         """URL value should survive create → get roundtrip."""
+
         class M(ProtoModel):
+            """Store a URL field for the round-trip check."""
+
             __tablename__: ClassVar[str] = 'tc_round'
             __storable__: ClassVar[bool] = True
             url: UrlField = Field(default=None)
@@ -588,3 +755,8 @@ class TestPydanticTypeCoercion:
         created = storage.create(M, {'url': AnyHttpUrl(original_url)})
         fetched = storage.get(M, created.id)
         assert str(fetched.url) == original_url
+
+
+# Changelog
+# - 2026-12-23: Replace private transaction tests with failed CRUD recovery.
+# - 2026-12-23: Complete test documentation and wrap long source lines.

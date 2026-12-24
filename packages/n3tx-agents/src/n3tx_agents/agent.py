@@ -1,15 +1,29 @@
-"""Runtime seam for agent preparation and execution.
+"""Agent — native preparation, SDK execution and protocol-history decoding.
 
-TTX messages are ground truth; provider-context reconciliation must remain
-in memory. Explicit early aclose() of run_stream is unsupported with the
-installed SDK: cleanup can fail and the interrupted history may be incomplete.
-Closing a stream does not establish rollback and must not trigger replay."""
+API surface:
+    CallConfig / PreparedCall — Normalized inputs and prepared SDK state
+    AgentDeps                — Trusted caller and tool-routing inputs
+    Agent.prepare/run        — One SDK loop with mandatory canonical TTX state
+    Agent.invoke             — Native Matrix AGENTIC with trusted CallConfig
+    Agent.run_stream         — Native streaming with finalized checkpoints
+    Agent.chat_history       — Decode incoming codec-tagged TTX messages
+
+Boundary: history.py owns agent-root policy and full SDK decoding. Entry
+adapters separately own callee authorization and fresh business execution
+guards. Trusted configuration crosses Matrix in task-local Python state, never
+in client command data, persisted metadata or transport replies.
+
+Stored records are ground truth; provider-context reconciliation stays in
+memory. Explicit early aclose() of run_stream is unsupported with the installed
+SDK: cleanup can fail and interrupted history may be incomplete. Closing a
+stream does not establish rollback and must not trigger replay."""
 
 from __future__ import annotations
 
 import json
 import logging
 from copy import deepcopy
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, Optional
 
@@ -31,15 +45,16 @@ from pydantic_ai.messages import (
 
 from n3tx_core import config
 from n3tx_actors.actor import Actor
-from n3tx_actors.models.actor_model import ActorModel
 from n3tx_actors.tx import TX
 from n3tx_core.models.ref import Ref, public_id_url
-from n3tx_core.utils.registrar import registered_models
-from n3tx_threads import Thread, TTX
+from n3tx_core.utils.erroring import MethodError
+from n3tx_threads import TTX
 
-from .history import _authorize_thread, open_thread, read_history
+from .history import (
+    HISTORY_CODEC, authorize_history, chat_history, create_history, get_history,
+)
 from .tools import discover_tools, make_tool
-from .utils import _agent_addr, _normalize_user, _resolve_llm
+from .utils import _agent_addr, _resolve_llm, _caller_user
 
 
 logger = logging.getLogger('n3tx.agents')
@@ -51,18 +66,21 @@ class AgentDeps:
 
     user: Optional[dict]
     agent_addr: str
+    ttx: TTX
 
 
 @dataclass(frozen=True)
 class CallConfig:
-    """Normalized call inputs shared by adapters and runtime."""
+    """Trusted execution inputs shared by policy adapters and the SDK runtime.
+
+    runtime_args preserves explicit backend model/tool/output/retry choices.
+    Nullable scope is compatibility metadata, never a permission grant."""
 
     task: str
     prompt: str
     tools: list
     user: dict | None
     constraints: dict
-    thread_id: int | None
     result_type: Any = None
     llm: Any = None
     has_llm_override: bool = False
@@ -77,7 +95,6 @@ class CallConfig:
             'tools': self.tools,
             'user': self.user,
             'constraints': self.constraints,
-            'thread_id': self.thread_id,
             'result_type': self.result_type,
             'scope': self.scope,
         }
@@ -88,26 +105,103 @@ class CallConfig:
 
 @dataclass(frozen=True)
 class PreparedCall:
-    """Execution-ready runtime state for one agent call."""
+    """Execution-ready SDK state with one mandatory canonical history owner."""
 
     root: Actor
     agent_addr: str
-    thread: Thread
-    message_history: list
+    message_history: list | None
     ai_agent: PydanticAgent
     deps: AgentDeps
     usage_limits: UsageLimits | None
+    ttx: TTX
+
+
+_trusted_call: ContextVar[tuple | None] = ContextVar(
+    "native_agent_call", default=None,
+)
 
 
 class Agent:
-    """Internal runtime owner for prepared agent execution."""
+    """Own native SDK preparation, execution and protocol-history decoding.
+
+    API: prepare builds SDK state; run/run_stream checkpoint finalized messages.
+    History helpers enforce agent-root policy or decode incoming SDK records.
+    invoke/invoke_stream preserve trusted inputs through native Matrix routing.
+    Entry adapters retain provider selection, scope checks and execution guards;
+    this class adds no alternate dispatcher, history container or retry loop."""
+
+    create_history = staticmethod(create_history)
+    get_history = staticmethod(get_history)
+    authorize_history = staticmethod(authorize_history)
+    chat_history = staticmethod(chat_history)
 
     @staticmethod
     def _value_or_call(obj, name, default=None):
         """Read native result attributes across callable/property variants."""
-        # 0. Resolve the SDK attribute and normalize its access convention.
         value = getattr(obj, name, default)
         return value() if callable(value) else value
+
+    @classmethod
+    def _command(cls, target, call: CallConfig, ttx: TTX, *, stream=False):
+        """Build native arguments without serializing runtime configuration."""
+        # 0. Reauthorize the exact owner before Matrix and provider admission.
+        owner = cls.authorize_history(
+            ttx, user=call.user, action="update", scope=call.scope,
+        )
+        model = target if isinstance(target, type) else type(target)
+        address = _agent_addr(target, model)
+        data = {
+            "task": call.task,
+            "ttx_ref": public_id_url(owner.id, target_cls=TTX),
+            "scope": call.scope,
+        }
+        if not isinstance(target, type) and getattr(target, "id", 0):
+            data["id"] = target.id
+        if stream:
+            data["stream"] = True
+        root = Actor.root()
+        if root is None:
+            raise RuntimeError("No Matrix root is available")
+        return root, TX(
+            "AGENTIC", f"ttx/{owner.id}", address, data=data,
+            meta={"user": _caller_user(call.user)},
+        )
+
+    @classmethod
+    async def invoke(cls, target, call: CallConfig, *, ttx: TTX) -> dict:
+        """Invoke guarded callee run through Matrix with trusted inputs."""
+        # 0. Task-local state cannot be supplied through client command data.
+        root, command = cls._command(target, call, ttx)
+        token = _trusted_call.set((command.target, ttx.id, call))
+        try:
+            response = await root.request(command)
+        finally:
+            _trusted_call.reset(token)
+        # 1. Preserve native semantic errors without retrying uncertain effects.
+        if response.is_error:
+            raise MethodError(
+                response.data.get("message", "Agent invocation failed"),
+                response.data.get("code", 500),
+            )
+        return response.data
+
+    @classmethod
+    async def invoke_stream(cls, target, call: CallConfig, *, ttx: TTX):
+        """Yield guarded native Matrix events with the same trusted call."""
+        root, command = cls._command(target, call, ttx, stream=True)
+        token = _trusted_call.set((command.target, ttx.id, call))
+        try:
+            # 0. Native Matrix owns streaming correlation and cancellation.
+            async for response in root.stream(command):
+                if response.is_error:
+                    raise MethodError(
+                        response.data.get("message", "Agent stream failed"),
+                        response.data.get("code", 500),
+                    )
+                if response.data:
+                    yield response.data
+        finally:
+            _trusted_call.reset(token)
 
     @classmethod
     def _persist_new_messages(
@@ -119,25 +213,25 @@ class Agent:
         checkpointing after a short append. Uncertain writes are not retried."""
         # 0. Serialize only the finalized suffix beyond the saved position.
         try:
-            user = _normalize_user(prepared.deps.user)
+            owner = cls.authorize_history(
+                prepared.ttx, user=prepared.deps.user, action="update",
+            )
             suffix = ModelMessagesTypeAdapter.dump_python(
                 messages[cursor:], mode='json',
             )
             # 1. Advance after each successful ordinary native append.
             for message in suffix:
-                thread = _authorize_thread(
-                    prepared.thread, user=user, action='update',
+                envelope = TX(
+                    name=message['kind'], source=f"ttx/{owner.id}",
+                    target=prepared.agent_addr, data=message,
+                    meta={'codec': HISTORY_CODEC},
                 )
-                thread.APPEND(TX(
-                    name='Message', source=prepared.agent_addr,
-                    target=public_id_url(thread.id, target_cls=TTX),
-                    data=message,
-                ), user_owner=user.get('user_id'))
+                owner.ATTACH(TTX.from_tx(envelope))
                 cursor += 1
         except Exception as error:
             logger.warning(
-                'Thread %s append failed (%s)',
-                prepared.thread.id, type(error).__name__,
+                'History %s append failed (%s)',
+                f"ttx/{prepared.ttx.id}", type(error).__name__,
             )
         return cursor
 
@@ -150,7 +244,6 @@ class Agent:
 
         def flush(messages: list) -> None:
             """Append new run messages unless persistence already failed."""
-            # 0. Retain a successful-prefix cursor and stop after uncertainty.
             nonlocal cursor, failed
             if failed or len(messages) <= cursor:
                 return
@@ -161,7 +254,6 @@ class Agent:
 
         async def checkpoint(ctx, *, node, handler):
             """Save finalized messages tagged by the SDK with this run ID."""
-            # 0. Preserve execution while flushing this run's finalized prefix.
             try:
                 return await handler(node)
             finally:
@@ -174,40 +266,17 @@ class Agent:
         return Hooks(node_run=checkpoint), flush
 
     @classmethod
-    async def prepare(cls, target, call: 'CallConfig') -> PreparedCall:
-        """Authorize a saved owner and history before provider/tool preparation.
-
-        Only a registered, saved ActorModel instance supplies implicit scope.
-        Other targets require explicit local business ownership. Resumption
-        checks the exact root and owner, while allowing explicit agent handoffs.
-        Missing caller identity remains anonymous for history and tools."""
-        # 0. Derive implicit ownership only from a registered stored instance.
-        model_cls = target if isinstance(target, type) else target.__class__
-        scope = call.scope
-        if scope is None:
-            if (
-                not isinstance(target, ActorModel)
-                or not getattr(model_cls, '__storable__', False)
-                or model_cls not in registered_models.values()
-                or type(target.id) is not int
-                or target.id <= 0
-            ):
-                raise ValueError("Agent calls require a saved business scope")
-            scope = Ref(public_id_url(target.id, target_cls=model_cls))
-        user = _normalize_user(call.user)
-        agent_addr = _agent_addr(target, model_cls)
-        root = Actor.root()
-        if not root:
-            raise RuntimeError(
-                "No Matrix root. Initialize a Matrix before running agents."
-            )
-        # 1. Resolve the saved owner and authorize before decoding or providers.
-        thread = open_thread(
-            scope=Ref(scope), agent_addr=agent_addr, user=user,
-            thread_id=call.thread_id,
+    async def prepare(
+        cls, target, call: 'CallConfig', *, ttx: TTX,
+    ) -> PreparedCall:
+        """Prepare one SDK agent with mandatory authorized TTX history."""
+        # 0. History admission precedes history reads and provider resolution.
+        owner = cls.authorize_history(
+            ttx, user=call.user, action="update", scope=call.scope,
         )
-        message_history = read_history(thread, user=user)
-        # 2. Reuse native provider selection, tool discovery and request limits.
+        message_history = cls.chat_history(owner)
+        # 1. Resolve runtime routing/provider inputs, not persisted authority.
+        model_cls = target if isinstance(target, type) else target.__class__
         agent_flag = getattr(model_cls, '__agent__', False)
         model_conf = agent_flag if isinstance(agent_flag, dict) else {}
 
@@ -219,6 +288,14 @@ class Agent:
             )
         )
 
+        agent_addr = _agent_addr(target, model_cls)
+
+        root = Actor.root()
+        if not root:
+            raise RuntimeError(
+                "No Matrix root. Initialize a Matrix before running agents."
+            )
+        # 2. Reuse native tool discovery, Pydantic AI and request limits.
         tool_specs = discover_tools(call.tools, root, caller_addr=agent_addr)
         if not tool_specs:
             logger.warning(
@@ -234,12 +311,21 @@ class Agent:
         }
         if call.result_type:
             agent_kwargs['output_type'] = call.result_type
+        retries = {}
+        for key, sdk_key in (
+            ("tool_retries", "tools"), ("output_retries", "output"),
+        ):
+            if key in call.constraints:
+                retries[sdk_key] = call.constraints[key]
+        if retries:
+            agent_kwargs['retries'] = retries
 
         ai_agent = PydanticAgent(llm, **agent_kwargs)
 
         deps = AgentDeps(
-            user=user,
+            user=_caller_user(call.user),
             agent_addr=agent_addr,
+            ttx=owner,
         )
 
         usage_limits = None
@@ -251,11 +337,11 @@ class Agent:
         return PreparedCall(
             root=root,
             agent_addr=agent_addr,
-            thread=thread,
             message_history=message_history,
             ai_agent=ai_agent,
             deps=deps,
             usage_limits=usage_limits,
+            ttx=owner,
         )
 
     @classmethod
@@ -275,14 +361,16 @@ class Agent:
                 deepcopy(prepared.message_history),
             )
 
-        result = await prepared.ai_agent.run(task, **run_kwargs)
+        from .threaded_mixin import _ttx_execution
+        with _ttx_execution(prepared.ttx):
+            result = await prepared.ai_agent.run(task, **run_kwargs)
 
         usage = cls._value_or_call(result, 'usage')
         new_messages = result.new_messages()
         # 1. Flush final protocol completion without replaying execution.
         flush(new_messages)
         # 2. Preserve the native result contract for independent host auditing.
-        all_messages = [*prepared.message_history, *new_messages]
+        all_messages = [*(prepared.message_history or []), *new_messages]
         result_dict = {
             'answer': result.output,
             'usage': {
@@ -292,8 +380,8 @@ class Agent:
             },
             'messages': all_messages,
             'message_count': len(all_messages),
-            'thread_id': prepared.thread.id,
         }
+        result_dict['ttx_ref'] = public_id_url(prepared.ttx.id, target_cls=TTX)
         return result_dict
 
     @classmethod
@@ -308,6 +396,8 @@ class Agent:
         seq = 0
         agent_run = None
         flush = None
+        from .threaded_mixin import current_execution
+        token = current_execution.set(prepared.ttx)
         try:
             hooks, flush = cls._history_hooks(prepared)
             run_kwargs = {'deps': prepared.deps, 'capabilities': [hooks]}
@@ -434,8 +524,10 @@ class Agent:
                         'requests': usage.requests,
                     },
                     'tool_calls': tool_call_count,
-                    'thread_id': prepared.thread.id,
                 }
+                done_data['ttx_ref'] = public_id_url(
+                    prepared.ttx.id, target_cls=TTX,
+                )
 
                 yield {
                     'name': 'done',
@@ -455,15 +547,21 @@ class Agent:
             }
         finally:
             # 3. Stream teardown finalizes interrupted model/tool messages.
-            if agent_run is not None and flush is not None:
-                flush(agent_run.new_messages())
+            try:
+                if agent_run is not None and flush is not None:
+                    flush(agent_run.new_messages())
+            finally:
+                current_execution.reset(token)
 
 
 # Changelog (Python has no block-comment syntax):
-# - 2026-11-04: Prepare parent-authorized TTX conversation roots; checkpoint
-#   Message children with fresh owner checks and canonical TTX targets.
-#   Remove legacy thread CRUD, codecs, implicit capture and unused call aliases.
-# - 2026-11-02: Use standalone threads and the agent-owned history decoder.
+# - 2026-11-11: Require TTX throughout preparation, dependencies and results;
+#   remove legacy journals/aliases and retain one SDK checkpoint loop.
+#   Add Matrix invocation with task-local trusted configuration and retries.
+# - 2026-11-11: Add trusted TTX SDK-history decoding with codec selection and
+#   insertion ordering; retain legacy preparation and checkpoint behavior.
+#   Add explicit scope-authorized TTX preparation and ATTACH checkpoints while
+#   retaining legacy identities; select one journal and return canonical refs.
 # - 2026-10-31: Reconcile SDK context in memory; append only new run messages.
 # - 2026-10-31: Document unsupported explicit early stream close and its risks.
 # - 2026-10-31: Checkpoint finalized history; remove observer dependencies.

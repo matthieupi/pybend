@@ -118,7 +118,8 @@ PUT  /{tablename}/{id}      -> update
 DELETE /{tablename}/{id}    -> delete
 POST /{tablename}/{id}/{method} -> @expose_route method
 GET  /{ClassName}/@...      -> UI shell/view route
-POST /files/upload          -> multipart upload when n3tx-files File is registered
+POST /files/upload          -> multipart upload + scope (parent $id)
+POST /files/for_scope       -> one parent-authorized page; no global list
 GET  /File/{id}/download    -> binary download mirror when n3tx-files is registered
 ```
 
@@ -147,3 +148,7 @@ read `BACKEND.md`, `FRONTEND.md`, or both based on the affected surface.
 Inspect framework source only when documentation is insufficient, stale, or
 contradicted by observed behavior. If source resolves a gap, update or propose
 updates to docs/skills.
+
+## Changelog
+
+- 2026-12-13: Specify the parent parameter for file routes.

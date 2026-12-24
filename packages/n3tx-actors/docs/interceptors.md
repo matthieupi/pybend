@@ -1,38 +1,32 @@
 # Interceptors
 
-[Messaging](actor-messaging.md) · [Authorization boundaries](actor-model.md)
+Call `actor.use(interceptor=None, *, on="inbox")` or decorate a sync or async
+`TX -> TX` function. Return the original or transformed TX to continue. Return
+`tx.error(message, code)` to stop. The chain propagates raised exceptions.
 
-`actor.use(fn, on='inbox')` registers a synchronous or async TX-to-TX function.
-It also supports decorator form. Return the incoming/transformed TX to continue,
-or an error TX to reject. Exceptions are not caught by the chain runner.
+Register checks on each subclass. Its chain starts empty. For an instance
+with two class checks and one instance check, in registration order:
 
 ```text
-class chain (FIFO) -> instance chain (FIFO) -> intercepted operation
-                        error -> short circuit
+incoming TX -> class A -> class B -> instance C -> intercepted method
+                  │          │           │
+                  └──────────┴───────────┴─ first error TX stops the chain
 ```
-
-Each Actor subclass gets a fresh class interceptor dictionary; parent-class
-registrations are not inherited by subclasses. Class registrations apply to
-instances of that class. Chains are per actor, not global middleware.
 
 ## Interception points
 
-| Owner / point | Error result |
+| Owner / point | Rejection behavior |
 |---|---|
-| Actor `inbox` | Sends rejection back and skips handler |
-| Actor `send` | Drops rejected outbound TX; no routing |
-| NetworkAdapter `request` | Returns rejection directly before dispatch |
-| NetworkAdapter `stream` | Uses the **request** chain; yields rejection then ends |
-| Matrix `inbox` | Drops interceptor rejection; pending replies are correlated before interception |
+| Actor `inbox` | Send error back; skip handler |
+| Actor `send` | Drop outgoing TX |
+| NetworkAdapter `request` | Return rejection before dispatch |
+| NetworkAdapter `stream` | Use request chain; yield rejection then end |
+| Matrix `inbox` | Drop rejection; pending replies correlate before interception |
 
-Matrix's `request()` is its own implementation and does not run a NetworkAdapter
-request chain. Matrix overrides send as well. Registering a function under an
-arbitrary point name does not cause a method to invoke it.
+Use the points above. Matrix overrides `request` and `send`, so register
+request checks on the ingress adapter.
 
 ## Runnable registration example
-
-Prerequisites: installed `n3tx-actors`. This only constructs an adapter and
-registers a policy function; it performs no requests or external IO.
 
 ```python
 from n3tx_actors import TX
@@ -40,33 +34,32 @@ from n3tx_actors.api.network_api import NetworkAPI
 from n3tx_actors.api.auth_interceptor import auth_interceptor
 
 api = NetworkAPI()
-api.use(auth_interceptor, on='request')
+api.use(auth_interceptor, on="request")
 
-@api.use(on='request')
+@api.use(on="request")
 def require_trace(tx: TX) -> TX:
-    if not tx.meta.get('trace_id'):
-        return tx.error('trace_id required', code=400)
-    return tx
+    return tx if tx.meta.get("trace_id") else tx.error("trace_id required", 400)
 ```
 
-To route calls, register the adapter with the intended Matrix and provide trusted
-model/caller metadata. Prefer application bootstrap for standard actor HTTP
-wiring; do not mount a second duplicate NetworkAPI router.
+This example configures a standalone adapter. [Actor HTTP bootstrap](network-adapters.md)
+registers its own adapter, authentication interceptor and routes.
 
 ## Auth interceptor requirements
 
-`auth_interceptor` requires `meta.model_cls`; without it, it passes through.
-It reads the verified caller from `meta.user`, computes a list `sql_filter`,
-checks create and class action rules, and defers resource-aware instance decisions
-to ActorModel. Anonymous denials return 401; authenticated denials return 403.
-Schemas pass through. Custom methods without explicit `access=` default to an
-authenticated boundary check, not an inferred domain ownership rule.
+Authenticate the connection first. Set `meta.user` from that identity and
+`meta.model_cls` from the selected target. Without model metadata
+`auth_interceptor` passes the TX through. Otherwise LIST retains declared
+`read` or wildcard SQL and any earlier server restriction. Without a read
+rule it uses `list`. The [receiving actor](actor-model.md) independently
+checks `list`, including for anonymous `{}`.
+For exposed actions preserve the exact Python name. The interceptor checks
+class actions and defers instance actions until ActorModel loads the row,
+including for anonymous callers. The receiver checks both kinds before
+materializing arguments. NetworkAPI policy denials return 401 for anonymous
+callers and 403 for authenticated callers, including deferred action checks.
+Raw Matrix action denials return 403.
 
-This is why merely attaching it to MCP or a custom adapter is insufficient:
-that ingress must supply trustworthy model/caller metadata and restrict dispatch.
-Do not log full TX payloads or caller tokens in a diagnostic interceptor.
+## Changelog
 
-Source: [actor.py](../src/n3tx_actors/actor.py),
-[network_adapter.py](../src/n3tx_actors/api/network_adapter.py),
-[auth_interceptor.py](../src/n3tx_actors/api/auth_interceptor.py).
-Tests: [test_interceptors.py](../src/n3tx_actors/tests/test_interceptors.py).
+- 2026-12-23: Distinguish boundary read SQL from receiving LIST policy.
+- 2026-12-23: Clarify class and instance action authorization boundaries.

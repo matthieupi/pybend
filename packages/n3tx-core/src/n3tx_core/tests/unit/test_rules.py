@@ -638,3 +638,4 @@ class TestComposition:
 
 # Changelog
 # - 2026-11-02: Use declared policy fields and quoted compiler identifiers.
+# - 2026-11-10: Restore original tests from 123d825 without behavior changes.

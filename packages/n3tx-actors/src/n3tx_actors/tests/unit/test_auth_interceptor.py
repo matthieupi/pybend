@@ -1,4 +1,5 @@
-"""
+"""Test boundary authentication, SQL filters, and action policy precedence.
+
 Test plan for auth_interceptor.py
 ===================================
 
@@ -67,7 +68,9 @@ import pytest
 from unittest.mock import MagicMock
 from typing import ClassVar
 
-from n3tx_actors.api.auth_interceptor import auth_interceptor, _get_method_access
+from pydantic import BaseModel
+
+from n3tx_actors.api.auth_interceptor import auth_interceptor
 from n3tx_actors.tx import TX
 from n3tx_core.authorize import ANYONE, AUTHENTICATED, OWNER, ROLE
 from n3tx_core.utils.decorators import expose_route
@@ -309,16 +312,30 @@ class TestSQLFilterInjection:
 
     @pytest.mark.asyncio
     async def test_list_sql_filter_with_compound_and_rule(self, user_dict):
-        model = MagicMock()
-        model.__name__ = 'AndModel'
+        """Compound read SQL uses a declared synthetic status field."""
+        # 0. Arrange a real schema without registering a stored model.
         from n3tx_core.authorize import Where
-        model.__access__ = {'read': AUTHENTICATED & Where(status='published')}
-        tx = TX(name='list', source='api', target='andmodel',
-                meta={'model_cls': model, 'user': user_dict})
+
+        class AndModel(BaseModel):
+            """Synthetic schema for published-record authorization."""
+
+            __access__: ClassVar[dict] = {
+                'read': AUTHENTICATED & Where(status='published'),
+            }
+            status: str = 'draft'
+
+        tx = TX(
+            name='list', source='api', target='andmodel',
+            meta={'model_cls': AndModel, 'user': user_dict},
+        )
+        # 1. Exercise boundary SQL generation.
         result = await auth_interceptor(tx)
+        # 2. Assert both conditions survive as bound SQL.
         assert not result.is_error
         clause, params = result.meta['sql_filter']
         assert 'AND' in clause
+        assert 'status' in clause
+        assert params == ['published']
 
 
 # ===================================================================
@@ -670,40 +687,85 @@ class TestEdgeCases:
 
 
 # ===================================================================
-# HELPER FUNCTION TESTS
+# CUSTOM ACTION POLICY PRECEDENCE
 # ===================================================================
 
-class TestGetMethodAccess:
-    """_get_method_access() helper extracts access rules from @expose_route."""
+class TestCustomActionPolicy:
+    """Boundary authorization uses real exposed class-method contracts."""
 
-    def test_method_with_endpoint_returns_access_rule(self):
-        model = MagicMock()
-        method = MagicMock()
-        method.__endpoint__ = {'access': OWNER}
-        model.favorite = method
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ('name', 'authenticated', 'public_wildcard', 'expected_code'),
+        [
+            ('missing', False, True, 401),
+            ('missing', True, True, None),
+            ('normal', False, True, 401),
+            ('normal', True, True, None),
+            ('explicit', True, True, 403),
+            ('explicit', True, False, None),
+            ('Run', True, True, None),
+            ('run', True, True, 403),
+        ],
+    )
+    async def test_boundary_action_policy(
+        self, name, authenticated, public_wildcard, expected_code, user_dict,
+    ):
+        """Honor exposure, explicit access, exact case, and identity gates."""
+        # 0. Arrange real methods and opposing explicit/wildcard policies.
+        class PolicyModel:
+            """Synthetic boundary target with case-distinct actions."""
 
-        result = _get_method_access(model, 'favorite')
-        assert result == OWNER
+            __access__ = {
+                '*': ANYONE if public_wildcard else ROLE('admin'),
+                'Run': ANYONE,
+                'run': ROLE('admin'),
+            }
 
-    def test_method_without_endpoint_returns_none(self):
-        model = MagicMock()
-        model.normal = MagicMock(spec=lambda: None)
+            @classmethod
+            def normal(cls):
+                """Represent an internal operation."""
+                return {'ok': True}
 
-        result = _get_method_access(model, 'normal')
-        assert result is None
+            @classmethod
+            @expose_route(
+                '/explicit',
+                access=ROLE('admin') if public_wildcard else ANYONE,
+            )
+            def explicit(cls):
+                """Represent an explicitly authorized operation."""
+                return {'ok': True}
 
-    def test_non_existent_method_returns_none(self):
-        model = MagicMock()
-        model.normal = MagicMock(spec=lambda: None)
+            @classmethod
+            @expose_route('/upper')
+            def Run(cls):
+                """Represent the public case-distinct operation."""
+                return {'ok': True}
 
-        result = _get_method_access(model, 'nonexistent')
-        assert result is None
+            @classmethod
+            @expose_route('/lower')
+            def run(cls):
+                """Represent the administrator-only operation."""
+                return {'ok': True}
 
-    def test_method_with_endpoint_but_no_access_returns_none(self):
-        model = MagicMock()
-        method = MagicMock()
-        method.__endpoint__ = {'route': '/test'}
-        model.test = method
+        tx = TX(
+            name=name, source='api', target='policymodel',
+            meta={
+                'model_cls': PolicyModel,
+                'user': user_dict if authenticated else {},
+            },
+        )
+        # 1. Exercise boundary admission without executing the methods.
+        result = await auth_interceptor(tx)
+        # 2. Assert admission or the exact identity/policy denial.
+        if expected_code is None:
+            assert result is tx
+            assert not result.is_error
+        else:
+            assert result.is_error
+            assert result.data['code'] == expected_code
 
-        result = _get_method_access(model, 'test')
-        assert result is None
+
+# Changelog
+# - 2026-12-23: Declare status on the compound LIST SQL fixture.
+# - 2026-12-23: Replace private lookup tests with action policy behavior.
+# - 2026-12-23: Consolidate boundary policy cases into one parameterized test.

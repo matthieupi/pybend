@@ -21,8 +21,10 @@ class TemporalRow(BaseModel):
 
 @pytest.mark.parametrize("field", ["aware", "optional"])
 @pytest.mark.parametrize("suffix", ["", "__gte", "__lt"])
-def test_aware_annotations_bind_iso_strings_with_storage_separator(field, suffix):
-    """Parse annotated aware fields and retain their original minute offset."""
+def test_aware_annotations_bind_iso_strings_with_storage_separator(
+    field, suffix,
+):
+    """Bind aware values while retaining their original minute offset."""
     # 0. This is an AwareDatetime field, not a plain datetime-only test seam.
     value = "2026-11-02T10:15:00.123456+05:45"
     result = compile_where(TemporalRow, {field + suffix: value})
@@ -33,7 +35,7 @@ def test_aware_annotations_bind_iso_strings_with_storage_separator(field, suffix
 
 
 def test_aware_datetime_objects_and_nullable_membership():
-    """Bind Python dates and nullable IN members through the same field type."""
+    """Bind Python dates and nullable IN members through their field type."""
     # 0. Preserve nonzero offsets when trusted Python supplies datetime values.
     value = datetime(2026, 11, 2, 10, 15, tzinfo=timezone(timedelta(hours=-4)))
     assert compile_where(TemporalRow, {"aware": value}) == (
@@ -51,7 +53,7 @@ def test_aware_datetime_objects_and_nullable_membership():
 @pytest.mark.parametrize("field", ["aware", "optional"])
 @pytest.mark.parametrize("value", ["2026-11-02T10:15:00", "not-a-date"])
 def test_aware_annotations_reject_naive_and_invalid_values(field, value):
-    """Rebuild native field metadata instead of bypassing timezone validation."""
+    """Rebuild field metadata without bypassing timezone validation."""
     # 0. Scalar and membership branches must both enforce awareness.
     with pytest.raises(ValueError):
         compile_where(TemporalRow, {field: value})
@@ -73,4 +75,6 @@ def test_naive_and_date_annotations_preserve_native_shapes():
 
 
 # Changelog
-# - 2026-11-02: Cover annotated temporal binding and native timezone constraints.
+# - 2026-11-02: Cover annotated temporal binding and native timezone
+#   constraints.
+# - 2026-11-10: Restore the original temporal predicate tests.

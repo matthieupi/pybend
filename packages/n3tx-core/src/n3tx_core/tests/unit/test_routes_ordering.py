@@ -186,3 +186,4 @@ def test_direct_http_pagination_bounds_allow_large_offsets(
 # - 2026-11-02: Cover HTTP pagination overflow and valid signed-64-bit offsets.
 # - 2026-11-02: Cover direct HTTP sort propagation, validation and overrides.
 # - 2026-11-02: Expect table-qualified trusted policy identifiers.
+# - 2026-11-10: Restore original tests from 123d825 without behavior changes.

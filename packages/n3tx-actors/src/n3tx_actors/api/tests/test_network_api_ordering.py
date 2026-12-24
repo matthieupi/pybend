@@ -258,3 +258,4 @@ def test_raw_actor_pagination_bounds_overflow_is_422(actor_ordering):
 # - 2026-11-02: Cover actor HTTP ordered pages, errors and legacy overrides.
 #   Include raw uppercase LIST propagation and structured error TXs.
 # - 2026-11-02: Expect table-qualified trusted policy identifiers.
+# - 2026-11-10: Restore original tests from 123d825 without behavior changes.

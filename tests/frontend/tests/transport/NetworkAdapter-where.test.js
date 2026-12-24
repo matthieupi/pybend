@@ -83,4 +83,5 @@ describe('native READ where transport', () => {
 });
 
 /* Changelog
+ * - 2026-11-10: Restore native predicate transport coverage.
  * - 2026-11-02: Cover native GET predicate serialization and RESULT routing. */

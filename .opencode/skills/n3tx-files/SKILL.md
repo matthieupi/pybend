@@ -7,8 +7,8 @@ argument-hint: "<file/upload/blob task>"
 # N3TX Files
 
 `n3tx-files` adds a first-class file resource without making core depend on
-file storage. Files are normal N3TX metadata records; bytes live behind a
-`FileStore` provider.
+file storage. Files are scoped metadata records. A saved parent owns access;
+a `FileStore` provider owns bytes.
 
 Use this skill instead of generic backend guidance whenever the task mentions
 uploads, downloads, blobs, attachments, `FileStore`, file addresses, range
@@ -19,11 +19,12 @@ requests, or passing files into exposed methods.
 ```python
 from n3tx_core.app import create_app
 from n3tx_files import File, LocalFileStore, configure_file_store
+from models import Issue
 
 configure_file_store(LocalFileStore('./file-blobs'))
 
 app = create_app(
-    models=[File],
+    models=[Issue, File],
     storage='sqlite:///app.db',
 )
 ```
@@ -36,7 +37,8 @@ If `configure_file_store()` is not called, `LocalFileStore` uses
 Package-owned routes:
 
 ```text
-POST /files/upload          multipart upload, form field: upload
+POST /files/upload          multipart upload + scope (saved parent $id)
+POST /files/for_scope       JSON scope + optional limit, offset
 GET  /files/{id}/download   binary download with optional Range support
 GET  /File/{id}/download    class-name download mirror
 ```
@@ -63,8 +65,8 @@ class AudioJob(ActorModel):
     __storable__ = True
 
     @expose_route('/transcribe', methods=['POST'])
-    async def transcribe(self, audio: File) -> dict:
-        local = await audio.ensure_local()
+    async def transcribe(self, audio: File, user: dict) -> dict:
+        local = await audio.ensure_local(user=user)
         # Process local without exposing server filesystem paths to clients.
         return {'filename': audio.filename}
 ```
@@ -72,11 +74,11 @@ class AudioJob(ActorModel):
 Payloads like `{"audio": "http://localhost:5000/File/1"}` resolve to authorized `File` instances
 before the method runs. Plain `str` parameters are not materialized.
 
-This URL path applies a read check. Dict validation and an existing File instance
-do not repeat that same check. `public=False` is descriptive: default File read
-access is ANYONE. `ensure_local()` currently supports LocalFileStore only. Review
-the [File guide](../../../packages/n3tx-files/docs/file.md) before exposing uploads,
-downloads or custom providers; metadata deletion and blob cleanup are separate.
+URLs, dictionaries and existing instances must identify a saved file. N3TX
+reloads it and authorizes the parent. The uploader has no separate grant.
+`ensure_local` is Python-only and requires a local store. Review the
+[File guide](../../../packages/n3tx-files/docs/file.md) before upgrading:
+unscoped legacy tables require an offline decision.
 
 ## Extension points
 
@@ -92,12 +94,14 @@ downloads or custom providers; metadata deletion and blob cleanup are separate.
 - Keep cloud/CDN dependencies optional.
 - Keep this package absent-by-default; import it only when an app uses files.
 - Do not auto-fetch plain strings; only `File`-typed method parameters resolve.
-- App code should pass `File` metadata or canonical File `$id` URLs, not provider-specific handles.
+- Pass a canonical File `$id`, not a provider-specific handle.
 
 ## Verification
 
 - `GET /File` returns the file schema when `File` is registered.
-- `POST /files/upload` returns file metadata.
+- Authenticated upload requires parent update and returns scoped metadata.
+- Parent read gates scoped pages and totals. Global lists reveal no rows.
+- Revoke parent access and verify metadata, bytes and typed inputs are denied.
 - `GET /files/{id}/download` and `GET /File/{id}/download` stream bytes.
 - Range requests return `206` and `Content-Range`.
 - `File`-typed method parameters materialize canonical absolute File `$id` URLs.
@@ -108,3 +112,7 @@ downloads or custom providers; metadata deletion and blob cleanup are separate.
 Read `AGENTS.md`, `BACKEND.md`, and `packages/n3tx-files/docs/file.md` first.
 Inspect source only when docs/skills are insufficient, stale, or contradicted by
 observed behavior. Update or propose docs/skills when gaps are found.
+
+## Changelog
+
+- 2026-12-13: Align file examples and checks with parent permissions.

@@ -1,17 +1,15 @@
-"""
-N3TX application builder and factory.
+"""N3TXApp — assemble storage and routes through the ASGI factory.
 
-Provides three levels of bootstrapping:
+The builder applies registrations; capabilities declare their dependencies.
 
-    Level 1 -- One-liner via create_app():
-        app = create_app(models=[Product, User], storage="sqlite:///app.db")
+    create_app(models=None, storage=None, routing="direct", ...) → FastAPI
+    N3TXApp(...).static(directory) → builder
+    N3TXApp(...).model(model_class, storage=None).build() → FastAPI
 
-    Level 2 -- Builder via N3TXApp:
-        pb = N3TXApp(storage="sqlite:///app.db")
-        pb.model(Product).model(User)
-        app = pb.build()
-
-    Level 3 -- Raw primitives (existing code in main.py, unchanged)."""
+Import capabilities before model declaration. Explicit table registrations
+override default storage. Building replaces the registry and may migrate
+storage or provision records. Configure policies before exposing routes.
+    app = create_app(models=[Product, User], storage="sqlite:///app.db")"""
 
 from types import MethodType
 from typing import List, Optional, Tuple, Type, Union
@@ -23,80 +21,12 @@ from n3tx_core.utils.registrar import (
 )
 from n3tx_core.utils.logging import setup_logging
 from n3tx_core.models.relationships import generate_relationship_models
+from n3tx_core.models.proto_model import _mixin_registry
 from n3tx_core.api.backend import FastAPIBackend
 from n3tx_core import config
 import n3tx_core.authorize as authorize
 
 _SSR_MODES = ('off', 'schema', 'bundle', 'full')
-
-
-def _uses_threads(model_classes: List[Type]) -> bool:
-    """Return True when selected models require native history infrastructure.
-
-    Agents and model-owned entry capabilities persist through canonical TTX.
-    Core detects selected capabilities structurally, never from optional-package
-    import state. Unrelated models do not activate history storage."""
-    # 0. Detect selected capabilities without importing optional packages.
-    for model_class in model_classes:
-        if (
-            getattr(model_class, '__agent__', False)
-            or getattr(model_class, '__notes__', False)
-        ):
-            return True
-        if any(
-            (
-                getattr(base, '__module__', '').startswith('n3tx_agents.')
-                and base.__name__ in {'AgentActor', 'AgentMixin'}
-            )
-            or (
-                getattr(base, '__module__', '').startswith('n3tx_threads.')
-                and base.__name__ in {
-                    'TTX', 'Thread', 'NotesMixin', 'ThreadedMixin',
-                }
-            )
-            for base in model_class.__mro__
-        ):
-            return True
-    return False
-
-
-def _thread_infrastructure_models(
-    model_classes: List[Type], *, app_agent: bool = False,
-) -> List[Type]:
-    """Return infrastructure for selected thread capabilities or app assistant.
-
-    app_agent indicates explicit assistant configuration; optional-package
-    import state never activates infrastructure for an unrelated app. A missing
-    required threads package raises ImportError before storage registration.
-    Noncanonical TTX registrations raise ValueError before storage binding."""
-    # 0. Scope infrastructure to this builder's selected capabilities.
-    if not (_uses_threads(model_classes) or app_agent):
-        return []
-
-    try:
-        from n3tx_threads import TTX
-    except ModuleNotFoundError as exc:
-        if exc.name != 'n3tx_threads':
-            raise
-        raise ImportError(
-            "Selected models or app_agent require n3tx-threads; install "
-            "n3tx-threads>=0.12.0 before building this application."
-        ) from exc
-    # 1. Refuse semantic subclasses and competing canonical-table owners.
-    for selected in model_classes:
-        if selected is TTX:
-            continue
-        if (
-            issubclass(selected, TTX)
-            or getattr(selected, '__tablename__', None) == TTX.__tablename__
-        ):
-            raise ValueError(
-                f"Cannot register {selected.__name__} as TTX infrastructure: "
-                "register TTX only; Thread is semantic and inherits TTX "
-                "storage. The tx_records table and /TTX/<id> identity "
-                "belong to TTX."
-            )
-    return [TTX]
 
 
 def _resolve_storage(storage) -> AbstractStorage:
@@ -170,6 +100,10 @@ class N3TXApp:
     Collects model registrations and configuration, then produces a
     fully configured ASGI application via :meth:`build`.
 
+    API: model/static collect declarations; build prepares native storage and
+    selected capability infrastructure, then installs routes and discovery.
+    Construction does not authorize callers or migrate existing databases.
+
     Supports two routing modes:
         - ``'direct'`` (default): routes_fastapi.py route factories (Level 1/2)
         - ``'actor'``: NetworkAPI adapter routes through Matrix."""
@@ -240,7 +174,7 @@ class N3TXApp:
         if self._debug:
             config.configure(debug=True)
         self._ssr_mode = _resolve_ssr(ssr)
-        self._app_agent = app_agent
+        self._options = {} if app_agent is None else {"app_agent": app_agent}
         self._app_meta = app_meta or {}
         self._remotes = remotes if remotes is not None else config.REMOTES
 
@@ -288,18 +222,7 @@ class N3TXApp:
         # 2. Prepare explicit models and optional native infrastructure.
         preparations = []
         explicit_model_classes = [model for model, _ in self._models]
-        infrastructure_models = _thread_infrastructure_models(
-            explicit_model_classes, app_agent=self._app_agent is not None,
-        )
         for model_class, per_model_storage in self._models:
-            if (
-                model_class in infrastructure_models
-                and any(
-                    result.model_class is model_class
-                    for result in preparations
-                )
-            ):
-                continue
             effective_storage = (
                 _resolve_storage(per_model_storage)
                 if per_model_storage is not None else self._storage
@@ -307,14 +230,29 @@ class N3TXApp:
             preparations.append(prepare_model(
                 model_class, storage=effective_storage,
             ))
-        for model_class in infrastructure_models:
-            if any(
-                result.model_class is model_class for result in preparations
-            ):
+        # Registered flags and explicitly composed bases can coexist.
+        capabilities = dict.fromkeys(mixin for _, mixin, _ in _mixin_registry)
+        for model in explicit_model_classes:
+            capabilities.update(dict.fromkeys(model.__mro__))
+        tables = {result.tablename for result in preparations}
+        options = self._options.copy()
+        provisioners = []
+        for capability in capabilities:
+            if "__bootstrap__" not in vars(capability):
                 continue
-            preparations.append(prepare_model(
-                model_class, storage=self._storage,
-            ))
+            dependencies, provision = capability.__bootstrap__(
+                explicit_model_classes, options,
+            )
+            for model in dependencies:
+                if model.__tablename__ not in tables:
+                    preparations.append(prepare_model(model, self._storage))
+                    tables.add(model.__tablename__)
+            if provision is not None:
+                provisioners.append(provision)
+        if options:
+            raise RuntimeError(
+                f"Import capabilities before configuring {', '.join(options)}"
+            )
         # 3. Generate and prepare field-declared relationship link models.
         #    Generation is deterministic; registration/table side effects are
         #    still centralized in apply_registration().
@@ -332,9 +270,8 @@ class N3TXApp:
         for result in preparations:
             apply_registration(result)
 
-        if self._app_agent:
-            from n3tx_agents.app_agent import provision_app_agent
-            provision_app_agent(self._app_agent, registered_models)
+        for provision in provisioners:
+            provision(registered_models)
         # 5. Create FastAPIBackend instance
         backend = FastAPIBackend(
             name=name,
@@ -522,11 +459,8 @@ def create_app(
 
 
 # Changelog
-# - 2026-11-04: Register only canonical TTX for selected entry capabilities;
-#   reject semantic subclasses/table collisions before registration and avoid
-#   duplicate TTX bindings while preserving explicit storage overrides.
-# - 2026-11-02: Resolve selected history capabilities through n3tx-threads;
-#   report a missing required package before applying model registrations.
+# - 2026-11-11: Bootstrap canonical TTX only for selected native agents,
+#   execution capture and explicit NoteMixin hosts; retire legacy history types.
 # - 2026-10-31: Refuse legacy Thread column removal before registration;
 #   validate exact target tables before registration or refuse the cutover.
 #   Declare Thread/TXRecord infrastructure without storage import effects.
@@ -535,3 +469,5 @@ def create_app(
 #   reopen exact validated targets without repairing existing schemas.
 #   Include selected __notes__ models in guarded history initialization.
 #   Remove Thread cutover checks and retain ordinary native registration.
+# - 2026-12-23: Select independent Note storage for NoteMixin hosts.
+# - 2026-12-24: Apply capability declarations without importing consumers.

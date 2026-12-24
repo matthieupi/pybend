@@ -1,4 +1,9 @@
-/** Native collection chrome, stable keyed children and packed card layout. */
+/** Native collection chrome, stable keyed children and packed card layout.
+ * API: NTTList renders ListElement membership, native create/paging controls
+ * and retained child controllers; focusFallback can receive retiring focus.
+ * ListElement owns querying and correlation; NTT owns shared entity values.
+ * Backend policy remains authoritative. Import registers the ntx-list tag;
+ * use its query property or JSON query attribute for independent pages. */
 import './ntx-item.js';
 import {ListElement} from './ListElement.js';
 import {NTT} from '../core/NTT.js';
@@ -481,6 +486,7 @@ export class NTTList extends ListElement {
 customElements.define('ntx-list', NTTList);
 
 /* Changelog
+ * - 2026-11-10: Restore focus recovery for unavailable list cards.
  * - 2026-11-02: Recover focus before owned cards are hidden or removed.
  * - 2026-10-26: Preserve native chrome and keyed query child controllers.
  *   Project list state, defer unsafe moves and isolate retained visibility.

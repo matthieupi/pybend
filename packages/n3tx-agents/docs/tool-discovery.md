@@ -1,109 +1,85 @@
 # Tool discovery and execution boundaries
 
-[Package](../README.md) · [Actor authorization](../../n3tx-actors/docs/actor-model.md)
-
-Tool schemas describe available operations. They do not prove that the caller
-may perform them. Use trusted model schemas and deliberately selected addresses.
-
-```text
-supplied addresses -> Matrix child lookup -> schema() -> ToolSpec
-                                                       |
-                                            generated typed function
-                                                       |
-Pydantic AI -> function(ctx, args) -> TX -> Matrix.request/stream
-                                             |
-                                         ActorModel
-```
+Pass registered actor addresses to `discover_tools` and inspect the resulting
+`ToolSpec` objects before exposing operations to Pydantic AI. Use only trusted
+schemas: the wrapper generator runs `exec()` on schema-derived text.
 
 ## Discovery reference
 
 | API | Contract |
 |---|---|
-| `discover_tools(actor_addrs: list, root, caller_addr: str = None)` | Returns `list[ToolSpec]` from exact child-address lookups |
-| `ToolSpec` | `actor_addr`, `method_name`, `tool_name`, `description`, `parameters`, `stream=False` |
-| `create_tool_function(spec)` | Generates an async callable using trusted schema metadata |
-| `make_tool(spec)` | Wraps it as a Pydantic AI Tool with `takes_ctx=True` |
-| `AgentDeps` | `user`, `agent_addr`; no adapter field |
+| `discover_tools(actor_addrs: list, root, caller_addr: str = None) -> list[ToolSpec]` | Exact Matrix child lookup; missing children/schemas are warned and skipped |
+| `ToolSpec(actor_addr, method_name, tool_name, description, parameters, stream=False)` | Tool address, operation, SDK name, description and parameter schema |
+| `create_tool_function(spec: ToolSpec)` | Typed async callable returning tool-result JSON text |
+| `make_tool(spec: ToolSpec)` | Pydantic AI Tool with `takes_ctx=True` |
 
-Missing children and classes without `schema()` are warned about and skipped.
-StorableMixin subclasses contribute `list/get/create/update/delete`; exposed
-schema methods contribute method tools, including streaming methods. Names use
-`{tablename}_{method}`.
+Discovery names tools `{tablename}_{method}`. StorableMixin models contribute
+CRUD and exposed schema methods contribute actions. Two exclusions matter:
 
-The caller is excluded only when its address exactly matches a supplied address.
-An instance address such as `agents/1` does not exclude `agents`. AgentActor
-subclasses exclude the historical names `run` and `stream_run`, **not** the
-current exposed `agentic` and `agentic_stream`. This is not a recursion guard.
+- The caller address must match exactly to skip a target. `agents/1` still
+  allows discovery on `agents`.
+- On agent-enabled models, discovery skips `agentic`, `agentic_stream`, `run`,
+  `run_stream` and `GENERATE`. Other exposed methods remain eligible.
 
-| Input generation | Behavior |
+| Generated input | Contract |
 |---|---|
-| CRUD fields | Omits `id` from writable fields and fields with `ui.protected` or `ui.display=False` |
-| Update | Requires only `id`; supplied fields are a patch, collections replace whole values |
-| Instance action | `scope == 'instancemethod'` adds required `id` |
-| Caller argument | Removes `user` from model-generated tool parameters |
-| Required arguments | Uses schema required list; empty/missing list falls back to all parameters |
-| Types | Maps string/integer/number/boolean/array/object to Python builtins; not full JSON Schema fidelity |
-| Optional `None` | Omitted before TX dispatch; required `None` retained |
+| List | Optional `limit`, `offset` only |
+| Get/delete | Required `id` |
+| Create | Schema-visible writable fields and their required keys |
+| Update | Required `id`; supplied fields form a patch |
+| Writable fields | Omit `id`, `ui.protected` and `ui.display=False` fields |
+| Instance action | Add required `id` |
+| Caller | Remove `user`; it is supplied as trusted metadata |
+| Required action parameters | Schema required list; empty/missing list falls back to all parameters |
+| Types | Primitive Python string/int/float/bool/list/dict mappings, not full JSON Schema |
+| Optional `None` | Omitted before TX dispatch; required `None` is retained |
 
-Generated identifiers normalize hyphens (and tool-name dots); invalid parameter
-identifiers are skipped. Generated code uses `exec()` over schema-derived text:
-schemas are trusted code inputs, not user-supplied tool definitions.
+Generated identifiers normalize hyphens and, for tool names, dots. Invalid
+parameter names are skipped. With a registered `tickets` actor on `root`:
+
+```python
+from n3tx_agents.tools import discover_tools, make_tool
+
+specs = discover_tools(["tickets"], root, caller_addr="assistant")
+sdk_tools = [make_tool(spec) for spec in specs]
+```
 
 ## Execution and security limits
 
-`_route_tool_call` obtains `Actor.root()`, sets TX source to the root address,
-and carries `meta={'user': ctx.deps.user}`. `agent_addr` is not the TX source.
-It calls Matrix directly, not NetworkAPI. Error TXs become `ModelRetry`; a retry
-does not make a denied operation authorized or undo an earlier side effect.
+Run tools inside an active `current_execution` TTX.
 
-| Path | What is enforced / missing |
-|---|---|
-| CRUD get/create/update/delete | ActorModel checks declared model policy when `meta.user` is not `None`; absent model policy passes |
-| List | ActorModel consumes `meta.sql_filter`; tool routing does not compute it and list does not call `_authorize` |
-| Exposed action | ActorModel evaluates explicit decorator `access=` when caller is not `None`; no HTTP default-auth gate here |
-| Method argument `user` | Removed from discovery; raw ActorModel dispatch does not inject it from metadata |
-| Explicit raw `user=None` | Native trusted-internal bypass; the agent runtime instead normalizes a missing caller to `{}` |
-| Protected fields | Discovery filtering is not equivalent to HTTP protected-field stripping/injection |
+```text
+ToolSpec -> make_tool -> SDK calls wrapper with arguments
+                           │
+                           ├─ current_execution -> TX.source = ttx/<id>
+                           ├─ ctx.deps.user     -> TX.meta.user
+                           └─ arguments         -> TX.data
+                                                  ↓
+                                      Actor.root() -> target
+                                        ├─ success -> JSON text to SDK
+                                        └─ error TX -> ModelRetry
+```
 
-Do not expose private collections to stock list tools on the assumption that
-passing a caller enforces row filtering. Do not accept identity from request
-bodies or treat tool-address selection as permission. Test denial and caller
-propagation on each real entrypoint. The existing
-[tool auth tests](../src/n3tx_agents/tests/test_tool_call_auth.py) explicitly
-exercise the internal bypass; they are not proof of external-user isolation.
+An SDK retry can repeat a write.
 
-Conversation history is stored as immediate Message TTXs beneath a semantic
-Thread root, not a mutable message list. See
-[TTX storage](../../n3tx-threads/docs/thread.md) and
-[agent history](mixin.md#thread-lifecycle). Runtime agent addresses still route
-tools; conversation access is checked against the real saved entity identified
-by `scope`. Read/update permission gates execution, read gates history access,
-and checkpoint writes recheck the parent. Root attribution is not a private
-owner grant. TTX declares deny-all access for configured HTTP boundaries, but
-raw Matrix LIST does not derive the corresponding filter. Do not offer raw TTX
-collection tools to untrusted callers; use parent-authorized history actions.
-
-Notes uses trusted Matrix `tx.meta.user` or named HTTP `user` injection. Its
-NOTE/NOTES actions follow parent update/read permission respectively. These
-specific capability guards do not establish caller injection for every exposed
-actor method. Never trust body-supplied identity or presentation filtering.
+Matrix calls bypass NetworkAPI's boundary interceptor. The
+[ActorModel authorization table](../../n3tx-actors/docs/actor-model.md#authorization-two-tiers-not-universal-enforcement)
+applies: raw LIST does not derive row filters, missing/None callers retain trusted
+semantics, and raw writes do not reproduce HTTP protected-field preprocessing.
+Discovery is not permission. Use caller-authorized domain actions for private
+collections/history; never offer generic TTX collection tools.
 
 ## Streaming tools
 
-Streaming specs route through `Matrix.stream()`. The tool consumes the stream
-server-side, returning one JSON string to the LLM: prefer a nested application
-`done.data`, otherwise concatenate text, otherwise return the collected events.
-An error TX or application `error` event raises ModelRetry. This can accumulate
-events in memory; it is not a bounded streaming-output interface for the LLM.
+The server buffers `Matrix.stream()` in memory and returns one JSON string.
+It prefers application `done.data`, then concatenated text as `{answer}`,
+then a single payload or `{events: [...]}`. Transport and application errors
+raise `ModelRetry`. Bound output at the source.
 
 ## Schema context
 
-The registered `agent` schema stage publishes enabled status, safe config keys
-(`self_tools`, `neighbors`, `neighbor_depth`), method names, and AgentActor's
-`agentic_endpoint`. The separate `llm` pipeline strips UI/identity noise, `$defs`,
-hidden/protected schema properties and selected method metadata. It is schema
-cleanup, not caller-aware redaction of model instance values.
-
-Evidence: [tools.py](../src/n3tx_agents/tools.py),
-[schema_ext.py](../src/n3tx_agents/schema_ext.py),
-[stream specs tests](../src/n3tx_agents/tests/test_streaming_tool_specs.py).
+The `agent` schema stage publishes enabled status, safe config keys
+(`self_tools`, `neighbors`, `neighbor_depth`) and Python method names.
+`neighbor_depth` metadata does not add recursive discovery. The `llm` pipeline
+removes UI/identity noise, `$defs`, hidden/protected schema properties and selected
+method metadata. It does not perform caller-aware redaction of instance values.

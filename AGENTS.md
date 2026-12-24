@@ -1,73 +1,88 @@
 # N3TX Contributor Guide
 
-This file owns contribution rules and navigation, not a second API manual.
-Paths and commands are relative to the N3TX checkout, which may itself be a
-separate repository inside an application.
+Work from the N3TX checkout the application actually imports. An editable
+dependency can have its own repository; confirm scope there before editing.
+All paths and commands below start at the N3TX root.
 
 ## Working Standard
 
-Work as a rigorous staff engineer: verify claims, understand the whole affected
-path, prefer simple native mechanisms, and preserve the user's work. Distinguish
-implementation evidence, intended design, reported tests and tests actually run.
-Do not conceal missing guarantees with application workarounds.
-
-1. Read [README](README.md), [the documentation map](docs/README.md), and the
-   relevant subsystem below before proposing changes.
-2. Explain the intended change, ownership, invariants and verification approach.
-3. Inspect the current implementation and relevant tests. Local precedent and
-   historical plans can be stale; resolve discrepancies before relying on them.
-4. Make the smallest complete change. Preserve unrelated edits and concurrent
-   work. Do not reset, commit, push or change dependencies without authorization.
-5. Verify the actual entrypoint, including invalid input and denied access, then
-   update the canonical documentation and affected navigation.
-6. Report a concise Step Review: changed behavior/files, checks, failures and
-   unverified boundaries. Do not claim coverage from truncated reads.
-
-For bug fixes, reproduce the failure with a test first, make the minimal fix,
-then refactor if needed. If reproduction is unavailable, state why and retain
-the verification gap. Explain architectural concerns separately from the fix.
+1. Read the [README](README.md), [documentation map](docs/README.md) and relevant
+   guide below. State which contracts change and how you will check them.
+2. Trace the declaration through schema, dispatch and persistence in current
+   source and tests. Resolve discrepancies. For a bug, reproduce it with a test
+   first or report what prevents reproduction.
+3. Preserve concurrent work. Get authorization before resets, commits, pushes,
+   dependency changes, deployments, live imports or paid provider calls.
+4. Check success, invalid input and denied access through the enabled entrypoint.
+   Use disposable storage. Keep secrets and runtime data outside Git.
+5. Update the affected guides and links. Report changed behavior, checks
+   actually run, failures and unverified paths.
 
 ## Read By Subsystem
 
 | Work | Start here |
 |---|---|
-| Model-first application | [Getting started](docs/GETTING_STARTED.md), [architecture](docs/ARCHITECTURE.md) |
-| Models, storage, API, auth | [Backend navigation](BACKEND.md), [models](docs/MODELS.md), [authorization](docs/AUTHORIZATION.md) |
-| Actor messaging and transports | [Actors](docs/ACTORS.md), [actor package](packages/n3tx-actors/README.md) |
-| Reasoning and tools | [Agents](docs/AGENTS.md), [agent package](packages/n3tx-agents/README.md) |
-| Files and byte storage | [File guide](packages/n3tx-files/docs/file.md) |
-| UI, forms, widgets, themes | [Frontend navigation](FRONTEND.md), [UI package](packages/n3tx-ui/README.md) |
+| Application setup | [Tutorial](docs/GETTING_STARTED.md), [architecture](docs/ARCHITECTURE.md) |
+| Models, storage, API, auth | [Backend](BACKEND.md), [models](docs/MODELS.md) |
+| Actors and transports | [Actors](docs/ACTORS.md), [actor package](packages/n3tx-actors/README.md) |
+| Agents and tools | [Agents](docs/AGENTS.md), [agent package](packages/n3tx-agents/README.md) |
+| History and User messaging | [TTX history](packages/n3tx-agents/docs/ttx-history.md), [TTX storage](packages/n3tx-threads/README.md) |
+| File resources | [File guide](packages/n3tx-files/docs/file.md) |
+| UI, forms, widgets | [Frontend](FRONTEND.md), [UI package](packages/n3tx-ui/README.md) |
 | Deployment and defaults | [Operations](docs/OPERATIONS.md) |
 
-Read both backend and frontend navigation for cross-stack work. Package guides
-own detailed mechanisms; `docs/` owns cross-cutting contracts. `.project/` holds
-working artifacts, not current API authority. Historical and generated snapshots
-are not substitutes for current guides or live schema.
+Read both backend and frontend guides for cross-stack changes. Use package
+guides for implementation details and `docs/` for shared contracts. Check
+historical examples, generated snapshots and `.project/` notes against current APIs.
+
+## Markdown callouts
+
+In user-facing responses, documentation and artifacts, use GitHub Markdown
+alerts: `> [!NOTE]` for context, `> [!TIP]` for helpful advice,
+`> [!IMPORTANT]` for essential information, `> [!WARNING]` for urgent risks
+and `> [!CAUTION]` for potential negative outcomes. Follow the marker with
+a quoted blank line (`>`), then the quoted body. Example:
+
+> [!NOTE]
+>
+> Composition roots wire policy; domain owners implement it.
 
 ## Architectural Constraints
 
-- Keep model fields, validation, permissions, methods and UI hints authoritative.
-  Reuse generated CRUD; use `@expose_route` for genuine domain behavior, not a
-  second CRUD implementation. An exposed method is not automatically atomic.
-- Separate factory/builder/raw construction from direct/actor routing. Actor
-  capability does not imply actor HTTP or identical authorization on every path.
-- Import optional mixin packages before defining models that use their flags.
-  Register storable models explicitly. Keep local relationships distinct from
-  absolute HTTP(S) `Ref[T]`; consult the scalar-annotation caveat in the model guide.
-- Reuse schema-driven entities, forms, widgets and renderer hooks rather than
-  duplicating schemas in clients. UI hiding and tool discovery are not access gates.
-- Verify caller propagation and permission enforcement on the enabled transport.
-  Do not trust a body-supplied identity or assume raw Python/TX has HTTP guards.
-- Keep secrets and runtime data out of Git. Use isolated test storage. Debug
-  registration grants admin in this checkout; production needs explicit security
-  configuration. Paid calls, live imports and deployment need authorization.
+> [!WARNING]
+>
+> A generic mechanism must never contain knowledge of a specific downstream
+> consumer. Extending the system with a new capability should not require
+> modifying its generic dispatcher, persistence engine, authorization
+> resolver or transport. Never import consumers or hardcode their names,
+> workflows, payloads, types or operation branches in generic mechanisms.
+> Keep schema resolution and storage strategy independent of consumers.
+> Keep required protocol logic generic. Domain owners define operations
+> through existing native hooks. Composition roots wire policy, never
+> implement it. Do not invent a registry or weaken authorization.
+>
+> **Deletion test:** If we deleted the downstream module tomorrow, would we
+> have to edit the upstream generic implementation? If so, investigate
+> reversed dependencies beyond unwiring the module. `DOCUMENT` belongs to the
+> opted-in capability, not an `ActorModel` dispatch branch. Preserve trusted
+> caller, target and permission checks. Likewise, an application's `Person`
+> model should not import an optional Mail module.
+
+- Import capabilities before declaring models and register storables explicitly.
+  Keep validation, policies, actions and UI hints on the model. Use generated
+  CRUD for edits, `@expose_route` for operations and native UI extension points.
+- Check [storage guarantees](packages/n3tx-core/docs/storage.md) before relying
+  on atomicity. Verify caller identity and [enforcement](docs/AUTHORIZATION.md#architecture)
+  on each transport. Never trust body identity, UI visibility or tool discovery.
+- Require explicit callee `AGENTIC` policy and fresh application checks.
+  [TTX history access](packages/n3tx-agents/docs/ttx-history.md) and scope
+  metadata do not authorize execution. Keep User DMs private.
 
 ## Tests
 
-Run backend commands from the N3TX repository root. Select the approved Python
-environment explicitly; do not silently use a parent application's interpreter.
-In the shared agent environment it is `/workspace/.venv-agents/bin/python`.
-Elsewhere set `N3TX_PYTHON` to the absolute path of your prepared environment.
+Run from the N3TX root with an explicitly selected prepared Python environment.
+The shared agent environment is `/workspace/.venv-agents/bin/python`; elsewhere
+set `N3TX_PYTHON` to your environment's absolute interpreter path.
 
 ```sh
 "${N3TX_PYTHON:-/workspace/.venv-agents/bin/python}" scripts/test-backend.py --list
@@ -75,22 +90,17 @@ Elsewhere set `N3TX_PYTHON` to the absolute path of your prepared environment.
 "${N3TX_PYTHON:-/workspace/.venv-agents/bin/python}" scripts/test-backend.py --short
 ```
 
-The runner isolates suites by process and working directory to avoid example
-module collisions. Listing suites is not test execution. Inspect its report
-output path when operating under restricted file ownership. Missing dependencies
-must be reported; install only into the approved environment when authorized.
+`--list` shows suites without executing them. `--short` reduces output and runs
+all suites by default. Each suite gets its own process and working directory.
+Results go to `.project/test-runs/backend-test-overview.json`; use `--overview-file`
+for an approved alternative. Report missing dependencies before installing anything.
 
-Frontend setup and Vitest/Playwright commands are maintained in the
-[test harness guide](tests/frontend/README.md). Run example apps from their own
-directories using the [example catalog](docs/EXAMPLES.md); seed only disposable
-databases. Test credentials in examples are not production credentials.
+Frontend setup and Vitest/Playwright commands: [test harness](tests/frontend/README.md).
+Run example apps from their own directories with disposable databases.
 
 ## Commits And Documentation
 
-When a commit is requested, follow `type(scope): Description [wave]`, checking
-recent history for the active wave. Update package mechanism documentation first,
-then cross-cutting guides and navigation. Keep changelog/release facts historical;
-add a dated correction or current-guide pointer instead of rewriting the past.
-
-Preserve shared editor access on new project files where the identities exist;
-do not broaden permissions on secrets, runtime data or unrelated directories.
+Update package details before overviews. Preserve standalone changelog and
+release records. When asked to commit, follow recent history for the wave in
+`type(scope): Description [wave]`. Preserve shared editor access on new project
+files without broadening access to secrets or runtime data.

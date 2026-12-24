@@ -324,3 +324,4 @@ def test_actor_deep_or_is_422(actor_where):
 # - 2026-11-02: Deny secret probes and require object-shaped LIST filters.
 # - 2026-11-02: Allow readable protected queries with policy intersection.
 # - 2026-11-02: Cover OR policy intersection and invalid expression errors.
+# - 2026-11-10: Restore original tests from 123d825 without behavior changes.

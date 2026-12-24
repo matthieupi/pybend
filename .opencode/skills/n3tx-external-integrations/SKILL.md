@@ -63,14 +63,15 @@ from n3tx_files import File, LocalFileStore, configure_file_store
 configure_file_store(LocalFileStore('./file-blobs'))
 ```
 
-App code should pass `File` metadata or canonical absolute HTTP(S) URLs such as
+App code should pass canonical absolute File URLs such as
 `https://api.example.com/File/1` across actor/method boundaries. Provider-specific handles stay
 behind the `FileStore` implementation.
 
 ## Guardrails
 
 Provider interfaces are extension points, not shipped remote-store support.
-`ensure_local()` currently requires LocalFileStore. A scheduled actor still needs
+`ensure_local(user=caller)` rechecks parent read access on a local store.
+A scheduled actor still needs
 an external scheduling mechanism. Keep secrets outside public model fields;
 review URL/redirect destinations, timeouts and credential forwarding. Actor
 wrapping alone does not prevent SSRF or establish authorization.
@@ -92,3 +93,7 @@ wrapping alone does not prevent SSRF or establish authorization.
 ## Source-reading policy
 
 Inspect framework source only when docs/skills are insufficient, do not cover the intended implementation, or observed behavior contradicts docs. Update/propose docs when gaps are found.
+
+## Changelog
+
+- 2026-12-13: Pass the trusted caller to local attachment resolution.

@@ -1,197 +1,106 @@
-"""Stored agent configuration adapters and published stream event schemas.
+"""AgentActor — stored configuration for native TTX-only reasoning.
 
-Execution uses the shared parent-authorized runtime; saved agents can infer
-their own parent scope. Stock exposed methods accept user only through kwargs:
-HTTP authentication does not prove caller propagation. Direct HTTP also has
-default/variadic argument parser limitations; see docs/agent-actor.md. These
-adapters are not a safe arbitrary external execution boundary."""
+API: tool_addrs resolves stored AgentTool records; run_config supplies trusted
+CallConfig to inherited Matrix agentic/agentic_stream and guarded run methods.
+Stream DTOs describe native text, thinking, tool and completion events.
 
-import json
-import logging
-from typing import Optional
+Boundary: configuration storage does not enable execution. Applications must
+explicitly declare AGENTIC access; stock unrestricted HTTP execution endpoints
+are not published. Register AgentActor/AgentTool normally and TTX only for
+history. Results remain native dictionaries with canonical ttx_ref."""
 
 from pydantic import Field
 
 from n3tx_actors.models.actor_model import ActorModel
 from n3tx_core.models.proto_model import ProtoModel
-from n3tx_core.utils.decorators import expose_route
-from n3tx_agents.agent import Agent, CallConfig
-from n3tx_agents.tool_model import AgentTool
 
-logger = logging.getLogger('n3tx.agents')
+from .agent import CallConfig
+from .mixin import _validate_options
+from .tool_model import AgentTool
 
-
-# -- Stream event models (non-storable -- pure schema) ----------------------
 
 class TextChunk(ProtoModel):
-    """Progressive text output from the LLM."""
+    """Progressive native text output."""
 
-    text: str = Field(default='')
+    text: str = ""
 
 
 class ToolCallEvent(ProtoModel):
-    """Agent is calling a tool."""
+    """A native SDK tool call and its complete arguments."""
 
-    tool: str = Field(default='')
-    args: dict = Field(default={})
-    call_id: str = Field(default='')
+    tool: str = ""
+    args: dict = Field(default_factory=dict)
+    call_id: str = ""
 
 
 class ToolResultEvent(ProtoModel):
-    """Result returned from a tool call."""
+    """The native SDK tool result."""
 
-    tool: str = Field(default='')
-    result: str = Field(default='')
-    call_id: str = Field(default='')
+    tool: str = ""
+    result: str = ""
+    call_id: str = ""
 
 
 class ThinkingChunk(ProtoModel):
-    """Agent is in a thinking/reasoning phase."""
+    """Progressive native reasoning output."""
 
-    text: str = Field(default='')
+    text: str = ""
 
 
 class DoneChunk(ProtoModel):
-    """Terminal event -- agent completed the task."""
+    """Terminal native completion with canonical history identity."""
 
-    answer: str = Field(default='')
-    usage: dict = Field(default={})
-    tool_calls: int = Field(default=0)
-    thread_id: Optional[int] = Field(default=None)
+    answer: str = ""
+    usage: dict = Field(default_factory=dict)
+    tool_calls: int = 0
+    ttx_ref: str = ""
 
 
 class AgentActor(ActorModel):
-    """A model whose instances ARE agents. Configuration is data, not code.
+    """Stored native agent policy, not an independently enabled execution API.
 
-    Fields:
-        name: Human-readable agent name.
-        prompt: System prompt for the LLM.
-        tools: Collection of AgentTool records.
-        llm: Pydantic AI provider:model string (e.g., 'ollama:llama3.1').
-        constraints: Budget/safety limits dict.
+    API: tool_addrs selects stored tools; run_config resolves fields into the
+    inherited Matrix execution seam. Prompt, LLM and constraints remain data.
+    Applications own explicit action policy, caller ingress and fresh guards.
+    Normal storage owns agent/tool configuration; TTX owns all history."""
 
-    Storage: constraints is serialized to JSON TEXT for SQLite.
-             tools uses the standard local model-list relationship pattern."""
-
-    __tablename__ = 'agents'
+    __tablename__ = "agents"
     __storable__ = True
-    __agent__ = True  # injects AgentMixin → provides agentic()
+    __agent__ = True
     __ui__ = {
-        'renderer': {'item': 'ntx-agent', 'detail': 'ntx-agent'},
+        "renderer": {"item": "ntx-agent", "detail": "ntx-agent"},
     }
 
     system_key: str = Field(
-        default='',
-        description=(
-            'Stable machine identity for framework-provisioned app agents'
-        ),
+        default="", description="Stable framework-provisioned agent identity",
     )
     name: str = Field(min_length=1, max_length=200)
-    prompt: str = Field(default='')
-    tools: list[AgentTool] = Field(default=[])
-    llm: str = Field(default='ollama:llama3.1')
-    constraints: dict = Field(default={})
+    prompt: str = ""
+    tools: list[AgentTool] = Field(default_factory=list)
+    llm: str = "ollama:llama3.1"
+    constraints: dict = Field(default_factory=dict)
 
     def tool_addrs(self) -> list:
-        """Resolve tool addresses from AgentTool records or plain addr strings.
+        """Resolve the configured AgentTool records into ordered addresses."""
+        return list(dict.fromkeys(tool.target for tool in self.tools))
 
-        When loaded from DB, ``self.tools`` is a shallow-hydrated
-        ``list[AgentTool]``. Plain strings are accepted for in-memory
-        construction and tests.
-
-        Returns:
-            List of actor address strings (e.g., ['grants', 'sources'])."""
-        # 0. Extract supported target representations from stored tools.
-        tool_addrs = []
-        if not self.tools:
-            return tool_addrs
-        for item in self.tools:
-            if isinstance(item, AgentTool):
-                tool_addrs.append(item.target)
-            elif isinstance(item, dict) and item.get('target'):
-                tool_addrs.append(item['target'])
-            elif isinstance(item, str):
-                tool_addrs.append(item)
-        # 1. Deduplicate while preserving configured order.
-        return list(dict.fromkeys(tool_addrs))
-
-    def call_config(
-        self, task: str, thread_id: int = 0, **kwargs,
-    ) -> CallConfig:
-        """Build a stored-policy call, forwarding trusted caller and scope.
-
-        Zero starts a conversation. A missing scope is inferred from a saved
-        registered agent; unsaved agents need an explicit saved parent Ref.
-        Prompt and tools remain stored policy, not per-call overrides."""
-        # 0. Resolve stored policy and preserve explicit runtime overrides.
+    def run_config(self, task: str, **kwargs) -> CallConfig:
+        """Resolve stored fields plus trusted Python runtime overrides."""
+        # 0. Preserve all backend-selected bounded runtime controls.
+        _validate_options(kwargs)
         return CallConfig(
-            task=task,
-            prompt=self.prompt,
-            tools=self.tool_addrs(),
-            user=kwargs.get('user'),
-            constraints={**self.constraints, **kwargs.get('constraints', {})},
-            thread_id=thread_id or None,
-            result_type=kwargs.get('result_type'),
-            llm=kwargs.get('llm', self.llm),
-            has_llm_override=True,
-            scope=kwargs.get('scope'),
+            task=task, prompt=kwargs.get("prompt", self.prompt),
+            tools=kwargs.get("tools", self.tool_addrs()),
+            user=kwargs.get("user"),
+            constraints={**self.constraints, **kwargs.get("constraints", {})},
+            result_type=kwargs.get("result_type"),
+            llm=kwargs.get("llm", self.llm), has_llm_override=True,
+            scope=kwargs.get("scope"),
         )
-
-    @expose_route('/agentic', methods=['POST'])
-    async def agentic(self, task: str, thread_id: int = 0, **kwargs) -> str:
-        """Execute the agent's reasoning loop.
-
-        Override — resolves DB-backed config, then delegates to the shared
-        runtime seam used by mixin-based agents.
-
-        Args:
-            task: The user task / query to execute.
-            thread_id: Existing conversation thread to continue. If omitted,
-                a new thread is created automatically.
-            **kwargs: Override llm, constraints, user, result_type and scope.
-                Caller and scope must come from trusted server context.
-
-        Returns:
-            JSON text with answer, usage, messages, message_count and the
-            opaque conversation-root TTX thread_id."""
-        # 0. Prepare and execute once through the shared native runtime.
-        call = self.call_config(task, thread_id=thread_id, **kwargs)
-        prepared = await Agent.prepare(self, call)
-        result = await Agent.run(prepared, call.task)
-        # 1. Retain the existing Python JSON-string response contract.
-        return json.dumps(result, default=str)
-
-    @expose_route('/agentic_stream', methods=['POST'], stream=True,
-                  events={
-                      'text': TextChunk, 'tool_call': ToolCallEvent,
-                      'tool_result': ToolResultEvent, 'thinking': ThinkingChunk,
-                      'done': DoneChunk,
-                  })
-    async def agentic_stream(self, task: str, thread_id: int = 0, **kwargs):
-        """Streaming agent execution — resolves tools from DB.
-
-        Override — same as agentic() but yields TX-aligned stream chunks via
-        the shared runtime seam.
-
-        Args:
-            task: The user task / query to execute.
-            thread_id: Existing conversation thread to continue. If omitted,
-                a new thread is created automatically.
-            **kwargs: Override llm, constraints, user, result_type and scope.
-                Caller and scope must come from trusted server context.
-
-        Yields:
-            Native text, tool_call, tool_result, thinking, done and error
-            dictionaries. Preparation errors propagate before yielding."""
-        # 0. Prepare the stored-policy call without another execution loop.
-        call = self.call_config(task, thread_id=thread_id, **kwargs)
-        prepared = await Agent.prepare(self, call)
-        # 1. Forward runtime events without changing the chat wire protocol.
-        async for chunk in Agent.run_stream(prepared, call.task):
-            yield chunk
 
 
 # Changelog (Python has no block-comment syntax).
-# - 2026-11-04: Forward parent scope, remove the tool-address compatibility
-#   alias and publish the existing optional thread_id completion field.
-#   Document caller/parser limits without changing exposed method signatures.
+# - 2026-11-11: Replace numeric/JSON-text execution adapters with inherited
+#   canonical TTX Matrix execution; remove unrestricted HTTP execution routes.
+# - 2026-11-11: Carry explicit TTX history through stored-agent adapters while
+#   preserving HTTP signatures, legacy IDs and scoped execution lifetime.

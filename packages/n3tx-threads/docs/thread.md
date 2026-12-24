@@ -1,183 +1,214 @@
 # TTX storage and model notes
 
-`n3tx-threads` stores interactions without a separate Thread container. A TTX
-targets the canonical reference of its owning entity. Host capabilities supply
-authorization and domain validation; TTX supplies serialization and native storage.
+Register `TTX` for execution, `Thread` and `Message` for
+[User conversations](#explicit-local-messaging-actions), and `Note` for
+[NoteMixin](#notes-and-caller-propagation) hosts. All four models use native
+storage. A numeric ID is meaningful only together with its model.
 
-`Thread(TTX)` is an empty semantic subclass for conversation-oriented Python
-code, such as `read_history(thread: Thread)`. It inherits the same fields, table,
-storage binding and operations without registering another actor. Register TTX
-only. `Thread.get(id)` constructs the subclass from the shared table; it does
-not filter by entry name or add authorization. APPEND still returns TTX children.
+## Operation decisions
 
-Stored identities remain `/TTX/<id>`. Do not independently register Thread or
-derive persistent references from its class name. Native `model_response()`
-would synthesize `/Thread/<id>`; public identity serialization must use TTX.
+`POST /TTX/{id}/authorize` and `POST /TTX/{id}/dismiss` are denied by
+default. Set `TTX.__access__["AUTHORIZE"]` and `TTX.__access__["DISMISS"]`
+before registration only for trusted operation roots. Keep the wildcard deny.
+Generic writes to roots, metadata and proposals must remain disabled.
+
+The caller must own and originate the active base TTX. A registered
+`table/id` target opts in by naming its reviewable operations:
+
+```python
+# On the local Event actor registered with Matrix and the model registry.
+__review_operations__ = {"plan"}
+```
+
+`meta.review` must contain `state: "ready"`. Other keys **inside** the
+decision are opaque to TTX. Only native TX transport keys (`req`, `seq`,
+`stream`, `stream_end`, `error`) may accompany `review` in stored metadata.
+Mixed-purpose roots are ineligible. Each transition compares the entire
+metadata snapshot, including transport values, before replacing the decision.
+`await root.AUTHORIZE(edits, user)` takes the operation's corrections
+(default `{}`). `await root.DISMISS(user)` passes `edits=None`. TTX sends
+one local Matrix `REVIEW` to the originating actor, with the trusted
+caller in `tx.meta["user"]`. From `n3tx_threads.ttx` read the active binding
+with `binding = current_review.get()`. Require `binding and binding[0] is tx`
+in the receiver, not just a source address. Do not mutate the request.
+
+1. `REVIEW` receives `operation`, `review` and `edits`. The origin checks
+   permissions and validates the complete operation before claiming it.
+   Reject with a TX error to leave the decision ready.
+2. Send a complete snapshot using `SET_REVIEW`. The SQLite comparison
+   includes identity, owner, active state and previous decision. Wait for
+   acknowledgement before any effects. Use `dismissed` for dismissal only.
+
+   ```python
+   reply = await matrix.request(TX(
+       "SET_REVIEW", tx.target, tx.source,
+       {**data["review"], "state": "applying"},
+       {"user": tx.meta["user"], "review": tx.uuid},
+   ))
+   ```
+
+3. Only the claiming dispatch may replace `applying` with another
+   `applying` snapshot or a terminal `applied` or `partial` outcome.
+   The origin owns execution order, recovery details and error reporting.
+   Stop on a failed write. Return `{}` after confirmed settlement, or a
+   `partial` snapshot if the final write failed. A lost acknowledgement
+   can leave `applying`. Never replay an in-flight or terminal decision.
+
+A history read, archive operation or ordinary conversation never approves work.
+
+## Representation and persistence
+
+| Model | Table | Public identity | Content |
+|---|---|---|---|
+| TTX | `ttx` | `/TTX/1` | Execution data and metadata |
+| Thread | `threads` | `/Thread/1` | `latest` JSON object or null |
+| Message | `messages` | `/Message/1` | Strict nonblank `desc` |
+| Note | `notes` | `/Note/1` | Strict nonblank `desc` |
+
+Each inherits from the same private, unregistered envelope, not from
+another table's model. Shared fields are `id`, `image`, `uuid`, `timestamp`,
+`name`, `source`,
+`target`, `kind`, `data`, `meta`, `user_owner`, `archived` and `status`.
+TTX requires a UUID and finite time; the other models supply both when absent.
+`kind` defaults to `""` on TTX and the class name on each sibling. It is
+not a lookup key. Sibling operation names default to uppercase class names.
+`user_owner` is a positive integer or null. `status` defaults to `READ` and
+also accepts `UNREAD` or `ASK`. `data` and `meta` are JSON objects; `data`
+holds extra payload only. Text is not trimmed or parsed as JSON.
+
+Before switching from packed history, stop writers and migrate offline.
+Preserve IDs, timestamps, UUIDs, ownership, archive state, metadata and
+unknown payload. Move declared text and preview fields out of `data` and
+rewrite local DM targets, including snapshot targets. Leave execution and
+opaque history in `ttx`. Registration does not convert rows, repair stale
+URLs or provide a second read path.
+
+### Storage operations
+
+Use [native CRUD](../../../docs/MODELS.md#storablemixin) on the concrete
+class. Python CRUD is trusted and bypasses HTTP policy. Each class starts
+with `{"*": NEVER}`. Restrict internal TX dispatch to trusted sources;
+missing caller metadata can bypass generic ActorModel policy. Neither the
+`source` address nor the UUID is proof of authority or delivery.
+
+`get` and `list` select one archive state. `archived=False` (default) selects
+active rows. `archived=True` selects archived rows only. A top-level boolean
+`where.archived` can replace the active LIST default. With `archived=True`,
+extra filters can only narrow the archive. Predicates apply before counts
+and pagination. Mutations and pair lookup include archived rows.
+
+```python
+page = Thread.list(archived=True, where={"user_owner": 7}, limit=10)
+first = page["data"][0] if page["data"] else None
+```
+
+On a saved active TTX, `history()` selects active TTX rows targeting its
+`ttx/id`; `threads()` selects active TTX rows sourced there. Neither follows
+DM links. `root.ATTACH(entry)` on TTX clones only another base TTX. It keeps
+UUID, time and status, targets the saved root, takes its owner, clears the
+archive flag and removes `meta.user`. Agent history has its own
+[root policy](../../n3tx-agents/docs/ttx-history.md#one-storage-and-policy-owner).
+
+## Native TX sending
+
+`Model.from_tx(tx, *, user_owner=None, archived=False, status="READ")`
+creates a detached draft from a JSON-object TX. `record.tx()` returns a
+detached transport copy. Only on the wire do declared content fields appear
+in `data` and `kind` in `meta`. Conflicting kind declarations are invalid.
+`user_owner`, `archived` and `status` stay local.
+
+`await record.send(tx)` sends a detached envelope from the saved `table/id`.
+Active and archived records qualify. Keep the record under its registered
+class, with no routing children and the class under Matrix. Invalid trees
+and missing records fail before dispatch. Class calls use inherited routing.
+Interceptors can change the copy. Sending alone adds no storage or receipt.
+
+## Explicit local messaging actions
+
+Compose `n3tx_threads.ThreadedMixin` before User's ActorModel. Register User
+as `users`, plus Thread and Message, with storage and Matrix. Configure the
+`OPEN_THREAD`, `MESSAGE` and `MARK_READ` rules on `Thread.__access__`
+before registration. Each defaults to the model's `NEVER` wildcard.
+The Thread actions independently verify saved owner,
+target and distinct local peer. Responses are native Thread dictionaries.
+
+| Action | POST path |
+|---|---|
+| `Thread.OPEN_THREAD(peer, user=None)` | `/Thread/open_thread` |
+| `await root.MESSAGE(desc, user=None)` | `/Thread/{id}/message` |
+| `root.MARK_READ(user=None)` | `/Thread/{id}/mark_read` |
+| `recipient.MESSAGE(desc, uuid="", timestamp=0, user=None)` | `/User/{id}/message` |
+| `recipient.THREADS(user=None)` | `/User/{id}/threads` |
+
+Table routes use `/threads` and `/users`. Matrix targets the class with
+`data.id` for member actions. Only trusted metadata supplies the caller.
 
 ```text
-Host model
-  |
-  +-- NOTE(message, user) -> ThreadedMixin -> TTX.create(...)
-  |
-  +-- NOTES(user) --------> ThreadedMixin -> TTX.list(...)
+OPEN_THREAD(peer="users/2") → reuse active, reopen archived or create
+Sender Thread 10: users/2 → users/1, user_owner=1
+  │  Message: users/1 → threads/10 (READ, root status unchanged)
+  ▼
+Matrix.send → users.MESSAGE(id=2, desc, uuid, timestamp)
+  ▼
+Receiver Thread 20: users/1 → users/2, user_owner=2
+     Message: users/1 → threads/20 (Message and root UNREAD, no echo)
 ```
 
-## TTX contract
+`MARK_READ` acknowledges only the caller's root. `THREADS` lists the
+caller's active roots newest root timestamp first. Direct User receipt
+generates a UUID when omitted and retains the default timestamp zero.
+Forwarded messages preserve both UUID and finite nonnegative event time.
 
-`TTX(tx, user_owner=...)` builds an unsaved snapshot. `TTX(**fields)` follows
-ordinary native reconstruction without rewrapping stored content. Construction
-does not authorize, save or dispatch the envelope. TTX declares deny-all access
-for configured HTTP boundaries; trusted Python storage calls remain available.
-Raw Matrix LIST does not derive a model policy filter, even with a caller in
-metadata. Use an authorized boundary; do not expose raw TTX collection tools.
+### Attachment and latest snapshots
 
-| Field | Meaning |
-|---|---|
-| `uuid` | Supplied TX identity; not an enforced deduplication key |
-| `name` | Entry name, such as `NOTE` |
-| `source` | Sender address, not proof of caller authority |
-| `target` | Canonical owning-entity reference |
-| `timestamp` | TX event time, not a server insertion timestamp |
-| `user_owner` | Trusted appender's positive integer user ID, or `None` |
-| `data` | Internal `{"payload": normalized_value}` JSON storage wrapper |
-| `meta` | Primitive correlation, stream and error metadata only |
+`Thread.ATTACH(message)` reloads the saved parent, clones the Message with
+the parent's owner and `target="threads/<id>"`, strips `meta.user`, saves
+the active copy and reopens the root. It returns the saved Message. The
+root's `latest` is detached JSON with top-level `desc`, not a foreign key.
+`Thread.history()` queries the active root's same-owner active Messages.
+Message edits, moves, archives and deletes repair affected roots from the
+newest active same-owner message by timestamp. Ties are unspecified.
+Direct creation is not delivery. Pair creation, append/cache and delivery
+are separate writes. Duplicate roots, partial history and uncertain delivery
+are possible. Do not automatically retry sends.
 
-Raw JSON values and valid JSON text are normalized once. Ordinary non-JSON
-strings remain text. Saved ActorModels become references; transient Actors
-serialize their declared JSON fields. TTX does not look up payload classes by
-name or reconstruct them on read.
-
-`.value` returns detached JSON or an unhydrated top-level reference. It does
-not parse strings again, recursively expand references, or perform target I/O.
-Nested JSON remains ordinary data. Callers own explicit casting and hydration.
-
-`user_owner` uses native-supported `Optional[int]` schema inference so new
-SQLite tables declare an INTEGER column while retaining strict validation.
-Existing TEXT columns require separate migration; this declaration does not
-repair old data.
-
-### Direct child operations
+## Notes and caller propagation
 
 ```python
-APPEND(self, tx: TX, *, user_owner: int | None = None) -> TTX
-threads(self, *, cursor: float | None = None, limit: int = 50) -> dict
+from n3tx_actors.models.actor_model import ActorModel
+from n3tx_threads import NoteMixin
+
+class Email(NoteMixin, ActorModel):
+    __tablename__ = "emails"
+    __storable__ = True
+    subject: str
+
+# After host/Note registration, inside an authorized application action:
+note = email.NOTE("Hello", user=caller)
+notes = email.NOTES(user=caller)
 ```
 
-These are low-level trusted Python helpers, like native `create` and `list`.
-They do not expose HTTP routes, authorize the caller, resolve an owning business
-entity, or traverse parent permissions. The calling action must establish access.
-TTX does not inherit ThreadedMixin.
+`POST /Email/{id}/NOTE` accepts `message` and returns a new Note targeting
+the host address. Its source is `users/<caller-id>` or `anonymous`, owner
+the injected ID or null. `POST /Email/{id}/NOTES` lists active Notes for
+that address, unordered and unbounded. Authorize both on the host. The mixin
+does not reload the host or add policy checks to trusted Python calls.
+Keep generic Note access closed.
 
-`APPEND` requires a saved parent and a TX, then creates a new TTX targeting the
-parent's canonical `/TTX/<id>` reference. Other envelope fields survive before
-normal TTX serialization. `user_owner` must be supplied explicitly when needed;
-it is not copied from the parent or incoming caller metadata. The original TX is
-not modified. Parent existence checking and insertion are separate operations.
+## Schema registration
 
-`threads` requires an existing parent and returns its immediate children only:
-`{"data": [...], "cursor": ..., "has_more": ...}`. Native selection filters by
-the parent's canonical reference and, when supplied, `timestamp < cursor`.
-Ordering is descending timestamp, never ID. A positive integer limit is required;
-the cursor is a finite number or `None`. The returned cursor is `None` on the
-last page, otherwise the last returned timestamp. Ties can be omitted across
-page boundaries; this is not a complete replay or stable concurrent snapshot.
+Each model supplies its own native fields, methods, identity and policies.
+There is no kind registry or projection stage. Register Thread and Message
+explicitly. [Factory selection](../../n3tx-core/docs/app-bootstrap.md#ttx-infrastructure-and-app-assistant-provisioning)
+adds Note for NoteMixin hosts and TTX for execution independently.
 
-## Shared entry operations
-
-`ThreadedMixin` is a plain reusable model capability with no persisted fields,
-inbox interception, execution context or root-creation behavior.
-
-```python
-_append_entry(self, tx: TX, *, user: dict | None) -> TTX
-_entries(self, *, name: str, user: dict | None) -> list[TTX]
-```
-
-Both helpers reload the host before evaluating native policy against its current
-state. Append checks `update`; reads check `read`. Missing users are anonymous
-(`{}`), not trusted-internal authorization bypasses. Attribution grants no access.
-
-Append replaces transport addressing with the saved host's canonical reference,
-retains UUID/source/timestamp, and delegates payload/metadata normalization to
-TTX. It performs one native record insert and never changes the host row.
-
-Reads select canonical target and entry name before fetching records, ordered by
-ascending `timestamp` alone. There is no ID tie-breaker, pagination, stable
-concurrent snapshot or automatic reference resolution. The result is unbounded.
-
-Note content and query values use the native storage layer's bound SQL
-parameters. They are never interpolated into SQL statements or identifiers.
-Quotes and SQL-looking text remain user data; manual SQL escaping or keyword
-filtering is neither required nor performed.
-
-## Notes capability
-
-Import `n3tx_threads` before defining models with `__notes__ = True`.
-Registration injects `NotesMixin`, which inherits the shared entry helpers.
-It adds no `notes` field or protected pointer and does not create a container.
-TTX storage must be registered explicitly.
-
-```python
-NOTE(self, message: str, user: dict = None) -> TTX
-NOTES(self, user: dict = None) -> list[TTX]
-```
-
-At model definition, native action permissions map `NOTE` to the parent's
-`update` rule and `NOTES` to its `read` rule. Unrelated access and protected-field
-declarations are preserved. Each operation also rechecks the current parent
-through the shared helper. There is no Notes-specific or per-author policy.
-
-`NOTE` validates nonblank text up to 16000 characters, then stores the raw
-message as the TX payload. There is no `{"content": text}` domain wrapper:
-`"123"` becomes a number, `"null"` becomes `None`, and native reference URLs
-remain live pointers. The internal TTX storage wrapper is unchanged.
-
-Direct HTTP uses `/NOTE` with `{"message": "..."}` and `/NOTES` with `{}`.
-Native named `user` injection supplies caller identity. Direct/Python note
-creation uses the server-derived `users/<user_id>` source address, or
-`anonymous` when no caller ID exists. Parent policy still decides access.
-
-Actor calls carry `NOTE` with `{id, message}` or `NOTES` with `{id}` when
-addressing the model class. A registered instance can omit `id`; a conflicting
-ID is rejected. Body `user`, `tx`, target and other undeclared arguments are
-rejected on the actor path. The original NOTE source/UUID/timestamp survive;
-only `meta.user` supplies attribution. Responses are sent once with native
-correlation. Other actions delegate without recording notes.
-
-The API returns full serialized TTX records, with content in `data.payload`,
-`timestamp` and `user_owner`. Python callers receive TTX instances and can use
-`.value`. There is no `kind`, `recorded_at`, `recorded_by`, `thread_id`, custom
-note projection or `read_notes` compatibility endpoint.
-
-## Explicit limits and migration boundary
-
-- Parent access does not authorize hydration of a referenced entity.
-- There is no automatic UPDATE history, replay, graph traversal or inherited
-  graph permission engine.
-- One insert is not SQL-level immutability, UUID deduplication, or a transaction
-  shared with other business mutations. Response failure can leave a saved note;
-  automatic retry is not safe.
-- The old Thread container, `TXRecord`, `current_execution`, `invoke_threaded`,
-  and execution-capture implementation are retired. Native bootstrap and agents
-  now use canonical TTX; legacy application consumers still require integration.
-  Old APIs are not restored by the semantic shim.
-- This source cut does not migrate old notes pointers, containers, database
-  columns, or snapshot targets. Do not start old applications against existing
-  data assuming native registration makes the schema compatible.
-- Focused test results must be reported separately; historical acceptance
-  does not establish readiness of the new contract or deployed applications.
-
-Implementation: [TTX](../src/n3tx_threads/ttx.py),
-[semantic Thread](../src/n3tx_threads/thread.py),
-[entry helpers](../src/n3tx_threads/mixin.py),
-[NotesMixin](../src/n3tx_threads/notes_mixin.py).
-
-## Changelog
-
-- 2026-11-04: Replace the container/codec/manifest documentation with TTX-backed
-  host streams, raw Notes wrappers and parent read/update permission mapping.
-  Add direct TTX child append and timestamp-page contracts.
-  Rename the shared capability implementation to mixin.py.
-  Add the empty semantic Thread subclass; keep TTX as the registered identity.
-  Record native bootstrap/agents integration and the raw LIST trust boundary.
-- 2026-11-02: Move generic thread documentation to the standalone package and
-  document codec-neutral payload reads; agent runtime details remain agent-owned.
+<!-- Changelog
+- 2026-12-17: Document native atomic proposals and typed provisional links.
+- 2026-12-17: Document opt-in AUTHORIZE and DISMISS on operation roots.
+- 2026-12-23: Document addressed review decisions and partial receipts.
+- 2026-12-23: Describe Thread ownership behind canonical DM actions.
+- 2026-12-23: Describe independent model tables, actions and DM snapshots.
+- 2026-12-23: Explain one origin dispatch and progress acknowledgements.
+- 2026-12-23: Configure action policy on independent receiving models.
+- 2026-12-24: Document opaque decisions and conditional transitions.
+- 2026-12-24: Specify the exclusive review envelope and metadata check. -->

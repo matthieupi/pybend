@@ -273,3 +273,4 @@ def test_pagination_bounds_preserve_none_zero_and_max_limit(ordered_storage):
 # - 2026-11-02: Reject invalid page bounds before SQL; retain valid ranges.
 # - 2026-11-02: Cover SQLite ordered pages, counts, NULLs and invalid keys.
 #   Include physical-column validation and preserved JSON/child hydration.
+# - 2026-11-10: Restore original tests from 123d825 without behavior changes.

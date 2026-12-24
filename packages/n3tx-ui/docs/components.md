@@ -1,7 +1,8 @@
 # Component lifecycle and extension
 
-[Frontend entry guide](../../../docs/frontend/ARCHITECTURE.md) ·
-[Tag and routing reference](../../../docs/frontend/COMPONENTS.md)
+Extend `NTTItem` for a custom card with the standard editor. Use `NTTElement`
+when the view must keep its DOM mounted. For collections, extend `NTTList`
+to keep keyed cards, paging and creation, or implement those controls on `ListElement`.
 
 ## Choose a base
 
@@ -17,37 +18,49 @@ Component (core: HTMLElement + actor bridge + schema + shadow styles)
   +-- NTTRouter (view mounting)
 ```
 
-`Component`, `NTTElement`, and `ListElement` are base classes, not registered
-tags. Standalone elements such as topbar, sidebar, profile, modal and reference
-picker do not all share this lifecycle. Agent-specific components belong to
-[n3tx-agents](../../n3tx-agents/README.md).
+Import base classes from `/core/Component.js`, `/components/NTTElement.js`
+and `/components/ListElement.js`. Import [registered elements](../../../docs/frontend/COMPONENTS.md)
+by tag name. `Component` already applies `Actor.subclass()`.
 
 ## Lifecycle
 
-| Hook/state | Actual responsibility |
-|---|---|
-| Constructor | Shadow root, actor registration, default data and stylesheet adoption |
-| `connectedCallback()` | Starts ResizeObserver and calls `prerender()`; can run again on reconnect |
-| `prerender()` | Optional structural DOM before schema/data; make it idempotent |
-| `define(proto)` / `definedCallback()` | Schema class ready, not necessarily records ready |
-| `DESCRIBE({proto,data})` | Entity schema/value delivery and signal subscription |
-| `value` setter on NTTElement | Tries `update(prev,next)`; schedules render when it returns false |
-| `scheduleRender()` | Coalesces via animation frame and waits for pending stylesheet adoption |
-| `render()` | Schema-aware presentation; may run repeatedly |
-| `disconnectedCallback()` | Base observer/subscription cleanup; call `super` in overrides |
-| `connectedMoveCallback()` | Native Component preserves observers/subscriptions for browser state-preserving moves; actual disconnects still clean up. |
+```text
+Connection → prerender() builds the shell (may run again on reconnect)
 
-Preserve structural DOM when it contains live children, stream output, or input
-state. This is an implementation responsibility, not a universal automatic
-guarantee: `NTTItem.render()` replaces its card markup. Do not use that strategy
-for a persistent chat shell. Do not call `Actor.subclass()` again on component
-subclasses; the bridge is established by `Component`.
+DESCRIBE → set schema and initial value → subscribe to entity
+                                              └─ signals → later values
+
+Value assignment with schema (initial or changed)
+  └─ update(prev,next)
+       ├─ true  → DOM already patched; keep mounted controls
+       └─ false → scheduleRender() → styles ready + frame → render()
+
+Disconnect → release listeners and subscriptions
+```
+
+| Hook | When to use it |
+|---|---|
+| Constructor | `super()` creates the shadow root, registers the actor, initializes data and starts stylesheet adoption |
+| `connectedCallback()` | Starts `ResizeObserver` and calls `prerender()` on each connection |
+| `prerender()` | Create structure once; allow calls before schema or data arrives |
+| `define(proto)` → `definedCallback()` | Read the model schema; records may arrive later |
+| `DESCRIBE({proto,data})` | `NTTElement` receives the entity and subscribes to its signal |
+| `update(prev,next)` | On `value` assignment with schema ready, return `true` after patching the DOM or `false` to schedule rendering |
+| `scheduleRender()` | Combine requests into an animation frame after pending stylesheet adoption |
+| `render()` | Apply current state. Set `_rendered = true` after mounting so equivalent values can skip work. |
+| `connectedMoveCallback()` | Keep subscriptions during a state-preserving DOM move |
+| `disconnectedCallback()` | Release app listeners and call `super.disconnectedCallback()` to stop observers and subscriptions |
+
+On explicit commit, `NTTElement.save()` sends `UPDATE` with the full `value`
+to `ref`. Handle the [write reply](../../../docs/frontend/MESSAGE_PROTOCOL.md#writes-and-responses)
+before reporting success. Use `error` for persistent text and
+`onValidationError(errors)` for `{field,message,type,input}` entries.
 
 ### Full DOM control
 
-Save as application `static/components/issue-summary.js`, import it in the shell,
-then use `<issue-summary ref="Issue/1"></issue-summary>` for an existing entity.
-This read-only example keeps native fetching/subscriptions and inserts data as text.
+Keep inputs, child controllers and stream output mounted by patching existing
+nodes. Save as `static/components/issue-summary.js`, import it, then use
+`<issue-summary ref="Issue/1"></issue-summary>` for an existing readable entity:
 
 ```javascript
 import { NTTElement } from '/components/NTTElement.js';
@@ -63,7 +76,7 @@ class IssueSummary extends NTTElement {
   render() {
     this.prerender();
     this.shadowRoot.querySelector('h2').textContent =
-      this.error || this.value?.title || 'Untitled issue';
+      this.error || this.value?.name || 'Untitled issue';
     this._rendered = true;
   }
 }
@@ -72,27 +85,30 @@ customElements.define('issue-summary', IssueSummary);
 
 ### Custom item renderer
 
-Prefer extending `NTTItem` when only display changes. This module keeps the native
-edit form, validation, save and action wiring. It uses a trusted static template
-and fills the application value through `textContent` after mounting.
+`NTTItem.render()` replaces card markup. Return fixed HTML from a size method
+and insert values in the matching post-mount hook. Here the `md`, `lg` and
+`xl` views show a title and a permission-gated Edit button:
 
 ```javascript
 // Application static/components/issue-card.js
 import { NTTItem } from '/components/ntx-item.js';
+import { permissions } from '/utils/Permissions.js';
 
 class IssueCard extends NTTItem {
   md() {
-    return '<h2 class="issue-title"></h2><button class="edit-btn">Edit</button>';
+    const edit = permissions.canAction(this.schema.access, 'update', this.value);
+    return '<h2 class="issue-title"></h2>' +
+      (edit ? '<button class="edit-btn">Edit</button>' : '');
   }
   md_mounted() {
     const title = this.shadowRoot.querySelector('.issue-title');
-    if (title) title.textContent = this.value?.title || 'Untitled issue';
+    if (title) title.textContent = this.value?.name || 'Untitled issue';
   }
   lg_mounted() { this.md_mounted(); }
   xl_mounted() { this.md_mounted(); }
   update(prev, next) {
-    // The inherited patcher assumes the built-in data-value DOM structure.
-    return false;
+    // Custom display markup lacks the standard data-value targets.
+    return this.mode === 'edit' && super.update(prev, next);
   }
 }
 customElements.define('issue-card', IssueCard);
@@ -106,150 +122,114 @@ with `item-tag="issue-card"` or declare model renderer hints:
 __ui__ = {'renderer': {'item': 'issue-card', 'detail': 'issue-card'}}
 ```
 
-The custom display above intentionally shows only a title and edit control, not
-all method/delete controls. The click is still permission-checked by the base
-edit handler; a production custom surface should also hide unavailable controls.
-Use `permissions.canAction(this.schema.access, 'update', this.value)` for that
-presentation check. Backend enforcement is still required.
-
-`usesCustomEditLayout` defaults to false: editing falls back to the base
-Formidable form even when size methods are overridden. Return true only when
-you implement the editor and its input/validation behavior. Post-render hooks
-are named for the active size (`md_mounted`, etc.). For custom listeners, clean up
-on re-render/disconnect, for example with your own AbortController.
+The `usesCustomEditLayout` getter defaults to `false`, preserving the
+Formidable editor. Override it to return `true` when supplying the complete
+editor, input handling and validation. Server policy still applies to writes.
 
 ## Collections
 
-`ListElement` provides data lifecycle, not a default grid. `NTTList` owns the
-header/count, create modal, load-more control, DOM reconciliation and packed grid.
-Extend `NTTList` to retain those features. A direct `ListElement` subclass must
-implement rendering and any pagination affordance it wants to expose.
+Without a `query`, a list displays the model's shared cache:
 
 | Surface | Behavior |
 |---|---|
 | `definedCallback()` | Subscribes to class UPDATE; first READ uses limit 20, offset 0 and UI population depth (default 1) |
-| `loadMore()` | Increments offset by 20 and requests another page |
+| `loadMore()` | Legacy mode: increments offset by 20 and requests another page |
 | `proto._paginationMeta` | Last paginated response metadata |
-| `value` | Array of cached entity addresses, not raw records |
+| `value` | Array of cached entity addresses |
 | `createChild(addr)` | Stamps a template or resolved tag with entity reference and select target |
-| `select`, `deselect`, `toggle`, `clearSelection` | Local Set-based selection |
+| `selected`, `select(addr)`, `deselect(addr)`, `toggle(addr)`, `clearSelection()` | Local Set-based selection |
 | `SELECT(data,tx)` | Toggles selection, forwards NAVIGATE when `router` is set |
 
 ### Independent native list queries
 
-Set `query` to give a native `NTTList` its own result membership and page
-metadata while continuing to share record values through NTT. Configure the query
-before connecting the element. Requests use the native collection GET endpoint.
-
-```javascript
-const open = document.createElement('ntx-list');
-open.query = {
-  where: {status: 'open'},
-  order_asc: 'id',
-  limit: 20,
-};
-open.setAttribute('model', 'Task');
-document.body.append(open);
-```
-
-The same configuration can be supplied declaratively as a JSON object:
+For filtered views of one model, give each list a `query`. Lists share NTT
+entities but store separate result IDs and page metadata. Set the property
+before connecting or supply JSON:
 
 ```html
 <ntx-list
-  model="Task"
+  model="Issue"
   query='{"where":{"status":"open"},"limit":20}'>
 </ntx-list>
 ```
 
-The JavaScript property accepts an object directly; attributes contain JSON text,
-not executable JavaScript. Changes to the observed attribute use the same query
-setter. A property assignment does not stringify or reflect itself back into the
-attribute. The latest explicit property/attribute assignment wins. Invalid JSON
-must fail closed rather than resurrect a previous query or use an unrestricted
-READ. Use `query`, not the superseded `searchQuery` property; no alias is retained.
+Equivalent assignment: `list.query = {where: {status: 'open'}, limit: 20}`.
+The latest assignment wins. The getter returns a clone; setting the property
+leaves the HTML attribute unchanged.
 
-Native `query = null` or removing the attribute intentionally returns to legacy
-READ mode. The JSON text `null`, arrays and scalar attribute values are invalid.
-Only `where`, `order_asc`, `order_desc`, `limit`, `depth` and `populate` are accepted
-configuration keys; page offsets belong to `loadPage()`. Invalid JavaScript
-assignment throws `TypeError` after retiring the old query; invalid HTML displays
-an error instead of throwing from the element callback. Corrected explicit input
-recovers, including reassignment of the last valid configuration.
+Example after two accepted pages (URLs abbreviated to IDs):
 
-Subclass adapters must respect readonly `queryInvalid` before automatically
-installing defaults or dispatching a page. `query` is null for both absent and
-invalid input; `hasQuery` distinguishes query mode (including failed configuration)
-from legacy mode. `invalidateQuery(message)` retires pending configuration and
-membership without enabling READ. Do not clear that latch from automatic refresh
-or reconnect; only an explicit valid assignment should recover it.
+```text
+Query A: open issues     [1, 4] + meta A ─┐
+                                          ├─ both observe Issue/4
+Query B: newest issues   [4, 7] + meta B ─┘
 
-The native READ transport JSON-encodes `where` in `GET /Task/_`. Defaults are
-`where={}`, `limit=20`, and `depth=0`; ordering is optional and its two directions
-are mutually exclusive. The backend compiles field conditions and `$or` groups
-within the existing row-policy restriction, then counts and pages in storage.
-The response remains `{data, meta}` with canonical records and
-`meta={total, limit, offset, has_more}`. No custom SEARCH method, capability hint,
-or replacement HTTP client is needed. Old method-query configuration is rejected.
+Issue.instances → "1", "4", "7" and any other cached records
+  └─ list without query → all cached addresses
 
-| Query-list surface | Ownership and behavior |
+A.loadMore() → upsert rows in shared cache → extend A's page only
+```
+
+| Only accepted query keys | Contract/default |
 |---|---|
-| `query` | Cloned configuration; changes retire pending replies immediately and start a fresh query when connected and ready. Query-to-query assignment preserves page state; switching query/legacy modes resets it. `null`, or removing the attribute, selects native legacy READ/cache mode. |
-| `value`, `meta` | This list's canonical record IDs and accepted page metadata, not every cached model instance. |
-| `loadPage(offset, {retain, append})` | Bounded native collection GET; replacement by default. `retain` keeps a confirmed same-context page during a refresh. |
-| `loadMore()` | Appends the next page to this query's membership, preserving returned order and shared record identity. |
-| `state`, `error`, `pending`, `hasCurrentPage` | Instance-owned loading, response and recovery state. |
-| `retainChild(child)` | Optional application hook to keep a draft/controller outside membership; never adds it to counts. |
-| `isVisibleRetainedChild(child)` | Presentation of retained work within the same caller/model context; failed reads and changed contexts still hide it. |
-| `isVisibleRecord(record)` | Optional presentation filter; not server authorization or a substitute for query filtering before pagination. |
-| `focusFallback` | Optional connected, focusable element used before a focused card is hidden/removed; absent/disconnected targets fall back to the native heading. Headless/embedded views must supply a visible focus target. External focus and visible retained drafts are not moved. |
-| `canCreate`, `openCreateModal()` | Native creation affordance and overridable creation intent. |
+| `where` | Native field conditions and logical groups such as `$or`; default `{}` |
+| `order_asc`, `order_desc` | Optional nonempty field name; mutually exclusive |
+| `limit` | Integer 1–100; default 20 |
+| `depth` | Integer 0–3; default 0 |
+| `populate` | Optional string |
 
-Native query responses are correlated with the request, model, schema and current
-caller. Stale or invalid replies cannot replace membership. Failed queries do not
-fall back to an unrestricted READ. Records are registered through the native class
-before children attach; the class-wide pagination envelope is not replaced.
+`READ` JSON-encodes `where` for `GET /Issue/_`. The server applies policy and
+filters before counting and paging. It returns `{data, meta}`: records carry
+`$schema` and `$id`; metadata contains `total`, `limit`, `offset` and `has_more`.
 
-Query-to-query assignment does not clear stored membership, metadata, selection
-or row subscriptions itself, but retires the previous pending request immediately,
-including when a subclass defers loading. Switching between query and legacy modes
-resets page state so cached legacy membership cannot masquerade as query results.
-Default `loadPage()` still marks the old page noncurrent,
-so the renderer hides it while loading; this is not an automatic visible-preview
-feature. Invalid configuration, model changes and disconnect retain their reset
-paths.
+| Query-list surface | Behavior |
+|---|---|
+| `query` | Changes retire pending replies and reload when connected and ready. Switching between query and shared modes resets page state. |
+| `invalidateQuery(message)` | Clear configuration and membership, block shared reads and set `queryInvalid` |
+| `value`, `meta` | Accepted canonical `$id` URLs and this list's page metadata |
+| `loadPage(offset=0, {retain=false, append=false}={})` | Nonnegative integer offset; replaces by default; `retain` keeps a confirmed same-context page while refreshing |
+| `loadMore()` | Appends using the last page's actual returned count |
+| `state`, `error`, `pending`, `hasCurrentPage` | `loading`/`ready`/`empty`/`error`, failure text, pending request, accepted-page visibility |
+| `retainChild(child)`, `isVisibleRetainedChild(child)` | Keep a controller outside membership/counts and choose its visibility within the same caller/model context |
+| `isVisibleRecord(record)` | Hide records locally after pagination |
+| `focusFallback` | Connected, focusable target before a focused card is hidden/removed; defaults to heading. Supply a visible target for headless views |
+| `canCreate`, `openCreateModal()` | Creation affordance and overridable creation intent |
 
-`NTTList` exposes stable `items` (direct native card children), `heading`, `status`,
-`create`, `refresh`, `paging` and `next` DOM references. `next` is the native
-load-more/retry button, not a separate replacement-page Next button. The heading's
-text node is separate from the count. The stable native renderer retains keyed
-children across ordinary updates rather than replacing the entire shadow DOM.
+**Invalid filters block reads.** A bad property throws `TypeError`; a bad
+attribute (including JSON `null`) displays an error. `query` returns `null`
+while `hasQuery` and `queryInvalid` stay true. Preserve that state through
+refresh, reconnect and adapter defaults until explicit valid input arrives.
+Setting the property to `null` or removing the attribute selects shared reads.
 
-Reordering applies physical DOM order, not CSS-only visual order. Where supported,
-the list uses `moveBefore()` only after checking move-safe lifecycle support across
-light and open-shadow descendants. Native Component's move callback preserves
-subscriptions; it does not suppress lifecycle reactions in unrelated custom
-elements. A narrow fallback can move idle stock cards and rebind their native refs.
-If a foreign/opaque custom subtree or retained work prevents a safe move, the list
-keeps that controller mounted and shows **“Order not applied…”** with
-`data-order-deferred`. Later renders retry. Do not claim unconditional reordering
-of arbitrary third-party cards or historical-browser parity.
+```text
+loadPage() → pending READ
+  ├─ stale reply → discard
+  ├─ matching ERROR or malformed page → failPage()
+  └─ matching RESULT → validate rows + meta → publish rows via proto.READ
+       └─ still current? → yes → replace/append IDs, set meta
+                                  └─ ready or empty → ntx:page-loaded
+```
 
-Two composed, bubbling events support surrounding views:
+`loadPage()` normally hides the previous page. Use `{retain:true}` to keep
+confirmed results during a same-context refresh. Replies must match the
+request, schema, model and caller. Failure hides results and retained work;
+model changes and disconnect reset pages. Caller checks run on activity.
+Concurrent writes can change later pages.
 
-- `ntx:page-loaded`: accepted query result, detail `{value, meta}`.
-- `ntx:list-rendered`: native presentation reconciled; no additional detail.
+`NTTList` keeps stable references to `items`, `heading`, `status`, `create`,
+`refresh`, `paging` and `next` (load more/retry). It reorders keyed children
+when descendants support safe moves. Otherwise it preserves mounted controllers,
+marks `data-order-deferred` and retries on a later render. Keep visible drafts
+and external focus in place.
 
-Authentication checks happen when requests, replies, updates and rendering occur;
-this does not introduce an identity polling service or replace server access rules.
-Legacy lists without `query` retain shared-cache READ semantics described in
-the table above. Applications with multiple filtered views should use query mode.
+| Composed, bubbling event | Detail |
+|---|---|
+| `ntx:page-loaded` | `{value, meta}` after an accepted query page |
+| `ntx:list-rendered` | No additional detail; presentation reconciled |
 
-The backend remains responsible for paging stability. Nonempty short pages may
-advance by their actual returned count; an empty page claiming more data is
-rejected. Load-more is not a cross-request database snapshot, and concurrent writes
-can still change subsequent pages.
+### Child rendering
 
-The template path takes precedence and retains the template's own display attrs:
+An `item-template` takes priority and preserves its display attributes:
 
 ```html
 <!-- Import issue-card.js and ntx-list.js first. -->
@@ -260,14 +240,12 @@ The template path takes precedence and retains the template's own display attrs:
 </ntx-list>
 ```
 
-Without a template, `createChild()` calls `this.childTag`; the base getter checks
-`item-tag`, then `schema.ui.renderer.item`, then `ntx-item`. A subclass overriding
-that getter owns its priority policy; preserve `super.childTag` if you want the
-attribute/schema behavior. Do not assume an attribute overrides every custom getter.
+Otherwise `childTag` tries `item-tag`, then `schema.ui.renderer.item`, then
+`ntx-item`. Delegate to `super.childTag` to preserve that lookup.
 
-Default child cascade: `xl -> md`, `lg/md -> sm`, `sm/xs -> xs`, `row -> row`.
-`item-display` overrides it. Wide default lists pack `md` cards using measured grid
-row spans while preserving DOM order; compact/sidebar lists do not use that layout.
+`item-display` overrides the default cascade: `xl → md`, `lg/md → sm`,
+`sm/xs → xs`, `row → row`. Wide default lists pack `md` cards using measured
+grid row spans while preserving DOM order.
 
 ## Adaptive display and styles
 
@@ -278,36 +256,29 @@ row spans while preserving DOM order; compact/sidebar lists do not use that layo
 | md | card | 400 |
 | lg | detail | 600 |
 | xl | page | 800 |
-| row | row | Explicit table mode, not auto-selected |
+| row | row | Explicit table mode |
 
 `display="md"` forces a size; `display="auto"` restores width-based selection.
-Override `displayBreakpoints` or `displayModeChanged(oldMode,newMode)` only when
-needed. Default `lg()`/`xl()` delegate to `md()`; they do not reveal hidden fields.
-Use the [styles getter](styling.md#shadow-dom-styles) for component CSS; there is
-no `$styles` node to reattach in the constructable-stylesheet path.
+Customize `displayBreakpoints` or `displayModeChanged(oldMode,newMode)` for
+container-specific layouts. Default `lg()` and `xl()` delegate to `md()`.
+Add component CSS through the [styles getter](styling.md#shadow-dom-styles).
 
 ## Methods and streams
 
-`NTTMethod` resolves `schema.methods[method]` and generates input fields. Layouts
-are `fieldset`, `inline`, and `button`; optional/defaulted fields use a disclosure,
-and zero-required-parameter methods can show a primary action without a large form.
-`show-label` exposes text for button layout. `ui.attach_to` positions a method
-after a field; it does not mutate that field.
+See [method attributes and readiness](../../../docs/frontend/COMPONENTS.md#method-controls).
+Import `{ NTTStream }` from `/components/ntx-stream.js`; it registers `ntx-stream`.
 
-```html
-<!-- Requires an existing model method marked stream=True and its parameter schema. -->
-<ntx-stream model="Issue" uuid="1" method="generate" show-output></ntx-stream>
-```
+| Surface | Contract |
+|---|---|
+| `callMethod()` | Sends current `value` with `meta.stream=true` and `meta.req`. Read and validate mounted inputs before calling it. |
+| `STREAM(data,tx)` | Dispatches typed event names to uppercase handlers; untyped data goes to TEXT |
+| `TEXT(data)` | Accepts string or `{text}`, `{chunk}`, `{content}`; `show-output` enables plain output |
+| `STREAM_END(data)`, `STREAM_ERROR(data)` | Finish local stream / show error; application `DONE` is a separate event |
+| `cancel()` / disconnect | Suppress later chunks and send STREAM_CANCEL |
 
-Import `/components/ntx-stream.js`. Plain output is opt-in via `show-output`.
-`NTTStream` sends a TX with `meta.stream`, routes replies to `STREAM(data,tx)`,
-and dispatches typed payload names to uppercase handlers such as `TEXT(data)`.
-Application `DONE` payloads and transport `STREAM_END` are distinct.
-
-`cancel()` suppresses subsequent client chunks and sends `STREAM_CANCEL`;
-disconnect calls it. The current adapter does not retain an SSE abort handle for
-this path, and the cancel message is not proof that backend work stopped. See
-[transport limits](../../../docs/frontend/TRANSPORT.md#streaming).
+Handle additional payload shapes in your stream subclass. Check
+[SSE completion and cancellation](../../../docs/frontend/TRANSPORT.md#streaming)
+before tying controls to a terminal event.
 
 ## Source and tests
 

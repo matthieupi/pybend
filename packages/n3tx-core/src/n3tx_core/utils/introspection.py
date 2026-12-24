@@ -1,9 +1,14 @@
+"""Model introspection for action schemas and storage relationships."""
+
 import functools
 import inspect
 import json
 import logging
 from types import UnionType
-from typing import Dict, Any, Callable, List, Tuple, Type, get_type_hints, get_args, get_origin, Union
+from typing import (
+    Any, Callable, Dict, List, Tuple, Type, Union, get_args, get_origin,
+    get_type_hints,
+)
 
 from pydantic import BaseModel, create_model
 from pydantic.json_schema import model_json_schema
@@ -14,9 +19,13 @@ logger = logging.getLogger('n3tx.utils')
 
 
 def pydantic_schema_for_type(t) -> Dict[str, Any]:
-    """
-    Extracts a Pydantic-style JSON schema or $ref for a given type.
-    """
+    """Extract a Pydantic-style JSON schema or $ref for a given type."""
+    if get_origin(t) in (UnionType, Union):
+        return {"anyOf": [
+            {"type": "null"} if arg is type(None)
+            else pydantic_schema_for_type(arg)
+            for arg in get_args(t)
+        ]}
     if hasattr(t, '__origin__'):
         logger.debug("Processing type: %s, origin: %s", t, get_origin(t))
     if hasattr(t, '__origin__') and t.__origin__ is Ref:
@@ -47,13 +56,11 @@ def pydantic_schema_for_type(t) -> Dict[str, Any]:
 
 
 def record_model_type(cls_, type_):
-    """
-    Collect the base Type from a type hint, recursively, and saves it in ther class's _referenced_models set.
-    """
+    """Collect models nested in an exposed method's type hints."""
     origin = get_origin(type_)
     args = get_args(type_)
     # If nested collection types, recursively record their models
-    if origin in (list, tuple, set, dict, Union):
+    if origin in (list, tuple, set, dict, Union, UnionType):
         for arg in args:
             record_model_type(cls_, arg)
     # If we reached the root type or a Pydantic model, record it
@@ -62,13 +69,11 @@ def record_model_type(cls_, type_):
 
 
 def collect_all_referenced_models(cls_, seen: set = None) -> set:
-    """
-    Recursively collects all models referenced by the given ProtModel cls_.
-    This recursively inspect classes in the method signatures of the exposed methods
-    and Ref[T] field types (single FK references to other models).
-    """
+    """Collect models referenced by exposed methods and relationship fields."""
     assert issubclass(cls_, BaseModel), "cls_ must be a subclass of BaseModel"
-    assert hasattr(cls_, '__n3tx_methods_json_signature__'), "cls_ must have a methods_json method to gather referenced models"
+    assert hasattr(cls_, '__n3tx_methods_json_signature__'), (
+        "cls_ must have a methods_json method to gather referenced models"
+    )
 
     if seen is None:
         seen = set()
@@ -76,11 +81,7 @@ def collect_all_referenced_models(cls_, seen: set = None) -> set:
         return seen
     seen.add(cls_)
 
-    # Ensure current model's methods are parsed
-    # TODO - Updates the logic to remove the coupling side effect
-    #        This walks the tree of methods and saves the discovered models into cls._referenced_models, but it should
-    #        be optimized both for performance (it is called again in the cls.schema) and to remove the coupling with
-    #        the cls._referenced_models, which could easily lead to bugs in the future.
+    # Signature generation populates cls_._referenced_models as a side effect.
     _ = cls_.__n3tx_methods_json_signature__()
 
     # Also collect Ref[T] targets (single FK references to other models)
@@ -101,11 +102,7 @@ def collect_all_referenced_models(cls_, seen: set = None) -> set:
 
 
 def pydantic_method_signature(method: Callable) -> Dict[str, Any]:
-    """
-    Generates a signature for a method, including its parameters and return type.
-    TODO - Currently unused. In the future this should ber used in proto_model.methods_json() to generate the base
-           signature
-    """
+    """Generate a method signature including parameters and return type."""
     sig = inspect.signature(method)
     type_hints = get_type_hints(method)
 
@@ -144,8 +141,10 @@ def _unwrap_many_to_many(field_type, field_metadata=None):
 
 
 @functools.lru_cache(maxsize=None)
-def get_many_to_many_fields(model_class: Type[Any]) -> List[Tuple[str, Type, Type | None]]:
-    """Return (field_name, target_model, through_model) for ManyToMany fields."""
+def get_many_to_many_fields(
+    model_class: Type[Any],
+) -> List[Tuple[str, Type, Type | None]]:
+    """Return field, target and through model for ManyToMany fields."""
     results = []
     for field_name, field_info in model_class.model_fields.items():
         field_type = field_info.annotation
@@ -153,7 +152,9 @@ def get_many_to_many_fields(model_class: Type[Any]) -> List[Tuple[str, Type, Typ
         if origin is Union and type(None) in get_args(field_type):
             field_type = get_args(field_type)[0]
 
-        relation = _unwrap_many_to_many(field_type, getattr(field_info, 'metadata', None))
+        relation = _unwrap_many_to_many(
+            field_type, getattr(field_info, 'metadata', None),
+        )
         if relation is None:
             continue
 
@@ -161,11 +162,15 @@ def get_many_to_many_fields(model_class: Type[Any]) -> List[Tuple[str, Type, Typ
         if isinstance(target_model, str):
             import sys
             module = sys.modules.get(model_class.__module__)
-            target_model = getattr(module, target_model, None) if module else None
+            target_model = (
+                getattr(module, target_model, None) if module else None
+            )
         if isinstance(through_model, str):
             import sys
             module = sys.modules.get(model_class.__module__)
-            through_model = getattr(module, through_model, None) if module else None
+            through_model = (
+                getattr(module, through_model, None) if module else None
+            )
         if target_model is not None:
             results.append((field_name, target_model, through_model))
     return results
@@ -222,7 +227,8 @@ def get_fk_list_fields(model_class: Type[Any]) -> List[Tuple[str, Type]]:
 
         if origin is list:
             args = get_args(field_type)
-            if args and isinstance(args[0], type) and issubclass(args[0], BaseModel):
+            if (args and isinstance(args[0], type)
+                    and issubclass(args[0], BaseModel)):
                 results.append((field_name, args[0]))
     return results
 
@@ -248,7 +254,8 @@ def get_ref_fields(model_class: Type[Any]) -> List[Tuple[str, Type]]:
         # Check for Ref[T] (generic alias with origin Ref)
         if origin is Ref:
             args = get_args(field_type)
-            if args and isinstance(args[0], type) and issubclass(args[0], BaseModel):
+            if (args and isinstance(args[0], type)
+                    and issubclass(args[0], BaseModel)):
                 results.append((field_name, args[0]))
     return results
 
@@ -278,7 +285,8 @@ def get_ref_list_fields(model_class: Type[Any]) -> List[Tuple[str, Type]]:
         item_type = args[0]
         if get_origin(item_type) is Ref:
             ref_args = get_args(item_type)
-            if ref_args and isinstance(ref_args[0], type) and issubclass(ref_args[0], BaseModel):
+            if (ref_args and isinstance(ref_args[0], type)
+                    and issubclass(ref_args[0], BaseModel)):
                 results.append((field_name, ref_args[0]))
 
     return results
@@ -309,7 +317,9 @@ def get_json_fields(model_class: Type[Any]) -> List[str]:
         # hydrated by storage/model construction. ManyToMany remains a separate
         # relationship primitive and is not JSON-backed here.
         if field_type is list or origin is list:
-            if _unwrap_many_to_many(field_type, getattr(field_info, 'metadata', None)) is not None:
+            if _unwrap_many_to_many(
+                field_type, getattr(field_info, 'metadata', None),
+            ) is not None:
                 continue
             results.append(field_name)
     return results
@@ -327,3 +337,6 @@ def _is_self_ref(field_type) -> bool:
             if isinstance(meta, _SelfRefMarker):
                 return True
     return False
+
+
+# - 2026-12-12: Describe union action inputs with JSON Schema anyOf.

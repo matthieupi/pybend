@@ -1,4 +1,9 @@
-/** Route native transactions through HTTP/WS with correlated replies. */
+/** Route native transactions through HTTP/WS with correlated replies.
+ * API: NetworkAdapter.send maps native operations to network requests;
+ * httpCallback and onError return correlated messages through the Matrix.
+ * READ serializes native where objects for collection GETs. Backend model
+ * validation and policy remain authoritative; this is not a query engine.
+ * Integration: construct with the native Matrix and configured API URL. */
 import HTTP from './HTTP.js';
 import assert from "../../utils/Assert.js";
 import {Utils} from "../Utils.js";
@@ -212,4 +217,5 @@ function collectionWriteTarget(target) {
 }
 
 /* Changelog
+ * - 2026-11-10: Restore serialization of native where predicates.
  * - 2026-11-02: Serialize native where objects in collection READ requests. */

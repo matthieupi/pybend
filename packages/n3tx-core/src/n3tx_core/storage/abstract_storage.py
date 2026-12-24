@@ -1,4 +1,8 @@
-"""Persistence contract for model CRUD, filtering and list ordering."""
+"""Persistence contract for model CRUD, filtering and list ordering.
+
+API: AbstractStorage defines schema creation and model CRUD operations.
+Boundary: callers supply trusted SQL filters; backends own row persistence.
+Integration: StorableMixin delegates to an injected implementation."""
 
 from abc import ABC, abstractmethod
 from typing import Any, Dict, List, Type
@@ -49,3 +53,4 @@ class AbstractStorage(ABC):
 
 # Changelog
 # - 2026-11-02: Define optional single-field native list ordering.
+# - 2026-11-10: Restore the native list ordering contract from 123d825.

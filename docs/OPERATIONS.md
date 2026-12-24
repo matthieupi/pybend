@@ -1,8 +1,9 @@
 # Operations
 
-This is a deployment checklist, not a claim that the tutorial is production-ready.
-Start with the [runnable application](GETTING_STARTED.md) and
-[bootstrap reference](../packages/n3tx-core/docs/app-bootstrap.md).
+Before starting an app against existing data, set the public URL and JWT secret,
+turn off DEBUG and choose a [migration mode](#migrations). Registration runs
+during [app construction](../packages/n3tx-core/docs/app-bootstrap.md), before
+the listener accepts requests.
 
 ## Configuration
 
@@ -16,60 +17,51 @@ outside Git, static directories, images and public discovery metadata.
 | `N3TX_SQLITE_DB` | `n3tx.db` | Database path when bootstrap does not supply storage |
 | `N3TX_JWT_SECRET` | Development secret | Replace with a strong deployment secret |
 | `N3TX_JWT_EXPIRY_HOURS` | `24` | Auth configuration; factory defaults to 24 unless explicitly passed |
-| `N3TX_DEBUG` | `false` | Keep false: DEBUG registration grants admin and errors expose more detail |
+| `N3TX_DEBUG` | `false` | `true` or `1` enables DEBUG, grants admin on registration and exposes more error detail |
 | `N3TX_LOG_LEVEL` | WARNING, DEBUG when debug enabled | Framework logger verbosity |
-| `N3TX_SSR` | `off` | Bootstrap optimization mode; validate bundle prerequisites before enabling |
+| `N3TX_SSR` | `off` | `schema`, `bundle` or `full` optimize delivery; bundle modes require esbuild |
 | `N3TX_SERVICE_NAME` | `api` | Distributed service identity |
 | `N3TX_SERVICE_TOKEN` | Empty | Trusted service credential; do not expose to browsers |
 | `N3TX_REMOTES` | `{}` | JSON remote-service configuration; review trust and network destinations |
 
-`config.configure()` changes globals, not all derived values or already-built
-routes. Changing port does not recompute API_URL there. Factory `debug=False`
-does not reset an already true global DEBUG. Start a fresh process with reviewed
-environment values rather than toggling production settings after import.
+```text
+Client → https://example.org/api/Issue/1 → proxy → ASGI listener
+         └─ advertised $id                         └─ e.g. 127.0.0.1:5000
+            N3TX_API_URL + /Issue/1                   set by server options
+```
+
+Restart after changing configuration. For example, changing `PORT` with
+`config.configure()` leaves `API_URL` unchanged. Check advertised URLs at
+`/_meta` and compare them with the public proxy path. See
+[bootstrap configuration](../packages/n3tx-core/docs/app-bootstrap.md#config-module).
 
 ## Before exposing HTTP
 
-1. Terminate TLS and verify canonical URLs, proxy routing and discovery output.
-2. Use native BaseUser authentication; restrict generic user CRUD and public
-   registration according to your application policy. Rotate leaked credentials.
-3. Test anonymous, owner, other-user and administrator requests on every enabled
-   transport. Direct lists use SQL policy alone: AUTHENTICATED is not a safe
-   private-list gate in this revision. See [Authorization](AUTHORIZATION.md).
-4. Test actual CORS headers. Factory/builder `cors_origins` is not forwarded to
-   FastAPIBackend; use the [raw backend setup](../packages/n3tx-core/docs/app-bootstrap.md#raw-primitives)
-   when explicit backend CORS is required. CORS is not authorization.
-5. Review public schemas/discovery for sensitive metadata. Hiding a form field
-   does not remove it from data responses or enforce write restrictions.
-6. Keep credentials, SQLite files and private uploads outside static directories.
-   App static files override package files by name; audit collisions.
-7. Configure operational limits at the appropriate boundary: request sizes,
-   authentication throttling, timeouts and agent budgets are not supplied by a
-   model declaration. Do not enable paid providers during smoke tests.
+| Concern | Required setup/check |
+|---|---|
+| Ingress | TLS, proxy routing, canonical URLs and discovery |
+| Identity/policy | Registration/User CRUD restrictions and allowed/denied requests for every enabled transport; [enforcement limits](AUTHORIZATION.md) |
+| CORS | Check actual headers; [factory forwarding gap](../packages/n3tx-core/docs/app-bootstrap.md#raw-primitives) |
+| Exposure | Public schema metadata and static-file collisions; keep secrets, databases and private uploads outside static roots |
+| Limits | Ingress request sizes/timeouts, authentication throttling and agent budgets are application-owned |
 
 ## Migrations
 
-Registration changes the database. SQLite auto-migration adds missing columns
-and attempts to drop columns absent from the model; it is **not additive-only**.
-Renames, type changes, backfills and legacy join-to-JSON transitions require
-explicit review. See the [storage migration contract](../packages/n3tx-core/docs/storage.md#migrations).
-
-```text
-review model/schema diff -> consistent backup -> restore into isolated database
-    -> run new registration/migrations -> verify data and permissions
-    -> approve rollout -> start reviewed release -> smoke checks
-```
-
-Coordinate writers during migration; do not rely on every worker independently
-starting against an old database. Preserve a compatible application release and
-tested restore procedure. A migration `down()` cannot reconstruct dropped data.
+1. Compare the model with existing columns. Default registration can drop
+   surplus columns. To refuse drift, pass a
+   [SQLiteStorage instance with `auto_migrate=False`](../packages/n3tx-core/docs/storage.md#non-migrating-model-registration).
+   It can still create missing tables and write data.
+2. Restore a consistent backup in isolation. Rehearse the intended registration
+   and migration order there. Verify records, links and permissions.
+3. After rollout approval, coordinate writers and use a single migration path
+   before starting workers. Check the release against the table below.
+4. Keep the compatible previous release and a tested restore procedure.
+   A migration `down()` cannot reconstruct dropped values.
 
 ## Persistence and recovery
 
 - Use a durable, writable volume with restricted access and monitor free space.
-- SQLite WAL/busy timeout reduces some contention; it does not remove single-writer
-  limits or guarantee lock-free operation. Domain methods are not automatically
-  transactions, and updates are last-write-wins.
+- Account for [SQLite concurrency and failed-write cleanup limits](../packages/n3tx-core/docs/storage.md#sqlitestorage-internals).
 - Use a SQLite-consistent backup mechanism or stop writers before copying the
   database and required journal state. A casual live copy of only the main file
   is not a verified backup.
@@ -90,6 +82,5 @@ tested restore procedure. A migration `down()` cannot reconstruct dropped data.
 | Recovery | Restored backup works with the intended application release |
 | Optional transports | Separate actor/WebSocket/tool caller and policy checks |
 
-The tutorial verifier checks in-process HTTP, SQLite values and HTML/asset
-delivery. Those checks do not establish browser rendering, restart durability,
-concurrency safety, remote-reference behavior or production readiness.
+Record which checks ran. Exercise browser rendering, restart, concurrent writes
+and remote resolution separately from in-process HTTP checks.

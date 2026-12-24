@@ -1,4 +1,9 @@
-/** Collection lifecycle with instance-owned native LIST query pages. */
+/** Collection lifecycle with instance-owned native LIST query pages.
+ * API: ListElement.query configures native selection; loadPage/loadMore own
+ * membership, pagination and correlated result acceptance for each list.
+ * NTT shares entity values, not this instance's filtered membership. Null
+ * query retains legacy READ/cache mode; invalid configuration fails closed.
+ * Integration: extend this lifecycle or NTTList for native presentation. */
 import {Component} from '../core/Component.js';
 import {NTT} from '../core/NTT.js';
 import {generateId} from '../core/Utils.js';
@@ -630,6 +635,7 @@ export class ListElement extends Component {
 }
 
 /* Changelog
+ * - 2026-11-10: Restore native filtered collection query pages.
  * - 2026-11-02: Use native filtered collection GETs for instance-owned pages.
  * - 2026-10-28: Preserve pages across query changes while retiring requests;
  *   reset page state when switching between query and legacy modes.

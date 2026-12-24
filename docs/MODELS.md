@@ -1,67 +1,78 @@
 # N3TX Model Layer
 
-Models own fields, validation, relationships, access rules and exposed behavior.
-The [tutorial](GETTING_STARTED.md) is a complete application; examples here are
-reference fragments unless stated otherwise.
+Declare a `ProtoModel` for validated data. Add `__storable__ = True`, a table
+name and an access policy to persist it. Pass the class and its related models
+to `create_app(models=[...])`. See the [issue tracker](GETTING_STARTED.md#your-first-api)
+for a complete declaration.
 
 ## ProtoModel
 
-Import `ProtoModel` from `n3tx_core.models.proto_model`. It extends Pydantic v2,
-provides `id: int = 0` and `image: str = ''`, and permits extra fields so response
-metadata can survive response validation. Extra fields are not automatically
-persistable database columns; declare application fields explicitly.
+`n3tx_core.models.proto_model.ProtoModel` extends Pydantic v2. It supplies
+`id: int = 0` and `image: str = ''`. Declare each persistent field, even though
+the model accepts extras for response metadata.
 
 | Declaration | Effect |
 |---|---|
-| `__storable__ = True` | Inject StorableMixin if not already inherited |
-| `__tablename__ = 'issues'` | Storage table and collection route |
-| `__access__` | Model action policy; missing actions fall back to authenticated |
-| `__owner_field__` | Attribute compared by OWNER; defaults to `user_owner` |
-| `__protected_fields__` | Generated update strips these; create specially injects `user_owner` |
-| `__hidden_fields__` | Removes fields from schema, not a general response privacy mechanism |
-| `Field(exclude=True)` | Excludes a value from normal Pydantic dumps; storage preserves declared excluded fields |
-| `__ui__` | Model UI configuration, when UI package is imported before declaration |
+| `__storable__ = True` | Inject StorableMixin if absent |
+| `__documentable__ = True` | Link saved local records with `DOCUMENT` |
+| `__tablename__` | Storage table and collection route |
+| `__access__` | Action policy; exact action -> wildcard -> AUTHENTICATED |
+| `__owner_field__` | OWNER attribute, default `user_owner` |
+| `__protected_fields__` | Generated update strips fields; create specially injects `user_owner` |
+| `__hidden_fields__` | Remove fields from schema |
+| `Field(exclude=True)` | Exclude from normal dumps; storage preserves declared fields |
+| `__ui__` | UI configuration when UI was imported before declaration |
 
-`Model.schema()` returns a deep copy of a per-class cached schema.
-`Model.invalidate_schema_cache()` clears that class's entry. Establish config
-and extensions before the first schema call; changing API_URL later can leave
-cached identities inconsistent.
+Use separate controls for schema visibility, dump exclusion and
+[write authorization](AUTHORIZATION.md#architecture). For example, `BaseUser`
+both hides `password_hash` and excludes it from dumps.
+
+## Documenting a saved record
+
+On an opted-in storable model, `host.DOCUMENT(doc, user=caller)` accepts
+a saved model or its canonical local Ref. It reloads both records, checks
+the host's explicit `DOCUMENT` rule (otherwise `update`) and the other
+record's `read` rule. It persists the link once and returns the Ref.
+The source does not have to be documentable. No network request, file
+upload, agent invocation or HTTP route is involved.
+
+Default storage is a private `documents: list[Ref]` on the host. Review
+the column addition before enabling it on an existing table. Native CRUD
+does not accept arbitrary links. The list is omitted from dumps; trusted
+Python readers must reauthorize each source before disclosing it. A host
+with its own relationship storage can implement `_store_document` instead.
+Cooperating calls are serialized in one process, not across workers.
 
 ## Schema Pipeline (proto_schema)
 
-The seven core stages are `base`, `strip_hidden`, `methods`, `defs`, `access`,
-`ui`, `metadata`. Imported packages insert stages relative to those names.
-`widget` is inserted before `ui`; UI's `viewable` follows `ui`; the agent stage
-is inserted after `methods`, not after UI.
+Set the public URL and register [schema stages](../packages/n3tx-core/docs/schema-pipeline.md)
+before calling `Model.schema()`. Each call returns a deep copy of the class's
+cached schema. Clear one entry with `Model.invalidate_schema_cache()`.
 
-The schema carries properties, required fields, method parameters/returns,
-descriptor scope, access rules, nested `$defs` and identity URLs. Method inputs
-omit `self`, `cls` and reserved `user`. `events=` declares stream event schemas;
-it is not automatic validation of every yielded event.
-
-Use the [pipeline reference](../packages/n3tx-core/docs/schema-pipeline.md) for
-stage registration, named pipelines and current Ref schema inconsistencies.
+Inspect `properties` for fields and `methods` for actions. Method inputs omit
+`self`, `cls` and `user`. `required` follows Python defaults; union types use
+`anyOf`. See [schema discovery](API_DATA_MODELS.md) for access, UI and `$defs`.
 
 ## Dump Pipeline (proto_dump)
 
-| Method | Result |
+| Operation | Result |
 |---|---|
-| `instance.model_dump()` | Pydantic field data; does not synthesize identity metadata |
-| `instance.model_response()` | Response pipeline: relationships and identity metadata |
-| `Model.referenced_json_schema()` | Schema fragment used in `$defs` |
-| `ProtoModel.blueprint()` | Registered model schemas keyed by registry/table name |
+| `instance.model_dump()` | Pydantic data without synthesized identity |
+| `instance.model_response(**kwargs)` | Enriched response |
+| `Model.referenced_json_schema()` | Related-model schema fragment |
+| `ProtoModel.blueprint()` | Registered schemas keyed by table/registry name |
 
-The response stages are `base -> relationships -> schema_url -> instance_url ->
-populate`. Hydrated children run through their response pipelines. Populated
-values overlay the base output. A stored entity's public identity is flat:
-`http://localhost:5000/Comment/2`, not `/Product/1/Comment/2`.
+```text
+issue.model_response()                       URL suffixes for issue 1
+  ├─ base → Pydantic dump
+  ├─ relationships → each hydrated local child runs model_response()
+  │                   └─ labels[0] → $schema /Label, $id /Label/2
+  ├─ schema_url → $schema /Issue
+  ├─ instance_url → $id /Issue/1
+  └─ populate → overlay any _populated values → response dictionary
+```
 
-Datetime handling uses native Pydantic behavior. UTC offsets containing seconds
-or fractional seconds are intentionally unsupported; exact JSON round trips are
-not guaranteed for those values. This does not exclude timestamp microseconds or
-ordinary minute-aligned UTC offsets.
-
-Extension fragment:
+To add a value after identity is available:
 
 ```python
 from n3tx_core.models.proto_dump import dump_extension
@@ -72,148 +83,163 @@ def provenance(instance, data: dict) -> dict:
     return data
 ```
 
-Extensions are process-wide registrations. Avoid duplicate names and unexpected
-side effects. Direct action handlers return the method result, not an automatic
-`model_response()` conversion of every return type. For guaranteed enriched
-action output, return an explicit response dictionary as in the tutorial.
+`dump_extension(*, after=None, before=None)` registers the function name globally.
+`register_stage(name, func, *, after=None, before=None)` is its imperative form.
+The seed takes `(instance, **kwargs)`; transforms take `(instance, data)`.
+Names must be unique and anchors must exist; choose only one of before/after.
+`get_pipeline()`, `remove_stage(name)` and test-only `clear_pipeline()` inspect/reset
+the pipeline. Custom actions must explicitly return enriched data when needed.
 
 ## StorableMixin
 
-Register each storable model with storage, normally through `create_app`.
-Constructing a model does not save it. Constructing a storable model with only
-`id` triggers a storage read; use `Model.get(id)` when handling missing rows.
+Constructing a model validates it without saving. `Model(id=1)` alone triggers
+a storage lookup; prefer `Model.get(1)` when the row might be missing.
 
-| Python operation | Contract |
+| Call | Contract |
 |---|---|
-| `Model.create(Model(...))` | Persist a validated model instance; bare dict is not accepted by this mixin's create implementation |
-| `Model.get(id, as_dict=False, populate=None)` | Instance or None; optional raw dictionary/population |
-| `Model.list(sql_filter=None, limit=None, offset=None, populate=None, ids=None, *, order_asc=None, order_desc=None, where=None)` | List, or `{data, meta}` when paginated; optional public-field ordering and ANDed field conditions |
-| `Model.update(id, patch)` / `instance.update(patch)` | Validate merged state; persist supplied keys |
-| `Model.delete(id)` | Delete row; no general relationship cascade |
-| `instance.save()` | Create if ID is falsey, otherwise update |
+| `Model.create(Model(...))` | Accept an instance and return the saved model with ID |
+| `Model.get(id, as_dict=False, populate=None)` | Instance/raw data or None |
+| `Model.list(sql_filter=None, limit=None, offset=None, populate=None, ids=None, *, order_asc=None, order_desc=None, where=None)` | List or paginated `{data, meta}` |
+| `Model.update(id, patch)` / `instance.update(patch)` | Validate merged state, persist supplied keys and return the updated model; missing lookup returns `None` |
+| `Model.delete(id)` | Remove the row; returns `None` |
+| `instance.save()` | Return the result of create for a falsey ID or update otherwise |
 
-Direct Python calls do not enforce `__access__`. Do not expose them from an
-unchecked custom route, tool or batch action. An instance update can validate
-against that instance's stale state. See [storage](../packages/n3tx-core/docs/storage.md)
-and [HTTP updates](API_CRUD_ENDPOINTS.md#update-resource).
+Authorize callers before using Python CRUD. These calls bypass HTTP policy.
+Use the returned instance after an update; a previously loaded object may be
+stale. See [storage](../packages/n3tx-core/docs/storage.md) for paging and concurrency.
 
 ## References
 
 ### Local relationships versus URL pointers
 
-| Annotation | Meaning | Persistence and response |
-|---|---|---|
-| `list[T]` | Ordered local related entities | Parent JSON ID array; hydrated child objects on read |
-| Local scalar `T` that remains a model annotation | Local related entity | Local ID storage and hydration; see rewrite caveat below |
-| `Ref[T]` | Absolute HTTP(S) entity identity | URL string, no automatic remote I/O |
-| `list[Ref[T]]` | Ordered URL pointers | JSON URL array, not local child ID array |
-| `Ref['self']` | Historical self-parent shorthand | Annotated integer marker, not URL Ref |
-| `dict` / primitive lists | Embedded values | JSON TEXT, no independent identity |
-| Explicit link model | Shared relationship with fields/identity | Its own registered resource |
+```text
+Issue 1 in SQLite                         Ordinary GET /Issue/1
+  ├─ labels: [2, 1]    → local batch read → [Label 2, Label 1]
+  └─ related: [URL]    → no lookup        → [URL]
+
+Issue 2 → labels: [2] → same Label 2 row
+                         └─ survives deletion of either issue
+```
+
+| Annotation | Persistence / response |
+|---|---|
+| `list[T]` | Ordered local ID array; hydrated children |
+| Scalar `T` remaining a model annotation | Supports child hydration; SQLite writes can fail (see below) |
+| `Ref[T]` | Absolute HTTP(S) URL string |
+| `list[Ref[T]]` | URL array |
+| `Ref['self']` | Historical integer parent marker |
+| `dict` / primitive lists | Embedded JSON |
+| Explicit link model | Independent row/identity for relationship data |
 
 ### Scalar annotation rewriting
 
-The runtime is not uniform across inheritance shapes. During
-`ProtoModel.__init_subclass__`, **only when StorableMixin is first injected**, it
-resolves type hints and rewrites bare Pydantic model class annotations other than
-the class itself into `Ref[T]`.
+Check inheritance before choosing a scalar field. When `ProtoModel` first
+injects `StorableMixin`, it converts bare Pydantic classes other than the model
+itself to `Ref`. Subclasses that already have the mixin skip this conversion.
 
-| Declaration condition | Effective annotation |
+| Declaration | Effective field |
 |---|---|
-| Fresh `class Parent(ProtoModel)` with `__storable__=True`, `child: Child` | `Ref[Child]`, requiring a URL |
-| `children: list[Child]` in that class | Unchanged local collection |
-| `child: Optional[Child]` in that class | Not a bare class; not rewritten |
-| New `child: Child` on a subclass already inheriting StorableMixin | Not rewritten; local model field |
-| Self type or unresolved/cyclic declarations | Requires explicit inspection/rebuild testing; do not assume a URL or local contract |
+| Fresh storable ProtoModel, `child: Child` | `Ref[Child]`, requires URL |
+| `children: list[Child]` | Local collection |
+| `child: Optional[Child]` | Not rewritten |
+| Subclass already inheriting StorableMixin, new `child: Child` | Local model annotation |
 
-This behavior was reproduced against the checked-out implementation. Inspect
-`Model.model_fields[field].annotation`, not just the written annotation, before
-choosing storage or request values. Do not refactor inheritance casually on a
-persisted model. Prefer the verified `list[T]` collection path where appropriate;
-nullable scalar and forward-reference storage/migration paths need their own
-tests. Pydantic `model_rebuild()` is the v2 rebuild API, not `update_forward_refs`.
+For a local scalar model, SQLite migration names the column `child_id` while
+CREATE and UPDATE use `child`. Use `Ref[Child]` for a URL or declare an integer
+`child_id` and resolve it explicitly.
+
+Inspect `Model.model_fields[field].annotation` for nullable, cyclic or forward
+references and before changing inheritance on persisted models.
+Pydantic v2 rebuilding uses `model_rebuild()`.
 
 ### URL reference contract
 
 ```python
 from n3tx_core.models.ref import Ref
 
-# Given a model class Label:
+# Label is an existing model class.
 ref = Ref[Label]('https://labels.example/api/Label/42')
 Ref.base_url(ref)  # 'https://labels.example/api'
 Ref.schema(ref)    # 'Label'
-Ref.id(ref)        # '42' (string)
+Ref.id(ref)        # '42'
 ```
 
-URLs must have HTTP(S), an authority and final schema/ID path segments; query and
-fragment are rejected. Typed refs check the target class name. Integer IDs,
-relative `/Label/1` paths and `n3tx://...` are not valid URL refs. Whitespace and
-a trailing slash are normalized. Pydantic field input is a string; helper
-constructors can additionally extract `$id` from supported objects.
+Supply an absolute HTTP(S) string ending in `/{ClassName}/{id}` with no query
+or fragment. The target name must match the type. Surrounding whitespace and
+trailing slashes are trimmed. `Ref.url(value)` can also extract `$id` from a
+dictionary or a model response. `public_id_url` builds class-name identities;
+`local_ref_id` extracts a URL's ID only for the configured local API.
 
-`ref.hydrate(user=..., context=resolver)` explicitly calls a resolver. Without
-one it raises RuntimeError. Ordinary validation, dumps and unpopulated storage
-reads do not contact the URL. `local_ref_id` extracts local relationship IDs only
-when an absolute URL belongs to the configured API; it does not make every Ref
-local. `public_id_url` builds local class-name identities.
+Validating, dumping and reading an unpopulated pointer require no remote I/O.
 
-Core exposes `Ref` as a URI string with `x-ref` at the type level. The enriched
-schema pipeline still rewrites bare scalar Ref fields into a legacy `$ref`
-shape; list Ref items retain URI metadata. This is a schema inconsistency, not
-permission to send an integer. See the [pipeline guide](../packages/n3tx-core/docs/schema-pipeline.md).
+```text
+ref.hydrate(user=caller, context=resolver)
+  ├─ no resolver → RuntimeError
+  └─ resolver → resolve(url, target_cls=..., user=..., context=...)
+                 └─ return result; ref still holds the URL
+```
+
+Both keywords default to `None`. Pass a
+callable, an object with `resolve`, or a context containing `reference_resolver`
+or `resolver`.
+
+Enriched scalar Ref schema currently uses a legacy `$ref` shape while list items
+retain URI metadata. Input remains a URL; see the
+[schema limitation](../packages/n3tx-core/docs/schema-pipeline.md#gotchas).
 
 ### Relationship lifecycle
 
-Register parent and child. Use existing saved children for association; a list
-field is not an automatic nested-create API. Replacing or clearing a list does
-not delete child rows. Deleting a parent does not guarantee cascade cleanup.
-No inverse collection or access inheritance follows from declaring a relation.
-Parent hydration does not independently authorize every child; do not attach
-private children to publicly readable parents without a verified policy design.
+Register both classes and save children before associating them. Replacing the
+list or deleting the parent leaves child rows intact. Maintain inverse links
+explicitly. A parent read can expose a child without checking its read policy.
 
-`ManyToMany[T]` remains a legacy link-model mechanism. It generates relationship
-metadata and link tables/indexes, not the ordinary `list[T]` storage contract.
-Existing join-backed data needs explicit migration before adopting JSON ID lists.
+`ManyToMany[T]` is a legacy link-table mechanism. Existing join-backed data needs
+explicit migration before conversion to JSON ID lists.
 
 ## BaseUser
 
 Subclass `n3tx_core.models.base_user.BaseUser`, set `__tablename__` and
-`__abstract__ = False`. Fields include `name`, `email`, `role` (default `user`)
-and excluded `password_hash`. The owner field is `id`.
+`__abstract__ = False`. Fields include `name`, `email`, `role='user'`,
+excluded `password_hash`; owner field is `id`.
 
-| Inherited method | Route for table `users` | Result |
+| Method | Route for `users` | Result |
 |---|---|---|
-| `register_user(name, email, password)` | `POST /users/register` | Token and user; duplicate email is 409 |
-| `login(email, password)` | `POST /users/login` | Token and user; invalid credentials are 401 |
+| `register_user(name, email, password)` | `POST /users/register` | `{token, user}`; duplicate email 409 |
+| `login(email, password)` | `POST /users/login` | `{token, user}`; invalid credentials 401 |
 
-Both methods explicitly allow ANYONE. Registration lowercases email, hashes the
-password via the create path and returns a JWT. The method is `register_user`,
-not `register`, to avoid the actor registration name. Email uniqueness is an
-application-level scan, not a concurrency-safe uniqueness guarantee.
-
-⚠️ Registration grants admin under global DEBUG. Generic User CRUD can also
-expose role assignment if you permit it: declare a restrictive User policy.
-Hidden schema fields alone do not protect request writes. See
-[Authentication](AUTHORIZATION.md#authentication-jwt).
+Registration lowercases email and hashes the password. Both methods explicitly
+allow `ANYONE`, even when model CRUD is private. Set DEBUG false before import
+to avoid [granting admin on registration](AUTHORIZATION.md#authentication-jwt).
 
 ## ActorModel
 
-`n3tx_actors.models.actor_model.ActorModel` combines Actor and ProtoModel.
-Its CRUD handler adapts schema/create/get/list/update/delete TX messages to model
-operations and publishes lifecycle events. Use [Actors](ACTORS.md) for message
-addresses, dispatch, interceptors and transport policy. Do not infer that a plain
-Python call has passed those guards.
+`n3tx_actors.models.actor_model.ActorModel` combines Actor and ProtoModel, adapts
+CRUD TX messages and publishes lifecycle events. [Actor contract](ACTORS.md).
+
+## ScopedMixin
+
+Compose `ScopedMixin` before `ProtoModel` or `ActorModel` to require a saved
+parent `scope: Ref`. Register both models. No parent mixin, inverse field or
+copied grant is required. Scope targets must be local, unambiguous, storable
+and not themselves `ScopedMixin` records.
+
+The default member rules delegate `read` to parent `read` and `update` and
+`delete` to parent `update`. Generic creation and global lists are closed.
+Use `for_scope(scope, user=caller, limit=50, offset=0)` for one authorized page.
+[Policy](AUTHORIZATION.md#scoped-records) ·
+[SQLite compatibility](../packages/n3tx-core/docs/storage.md#migrations)
 
 ## Optional File Resource (`n3tx-files`)
 
-`File(ActorModel)` stores metadata; FileStore stores bytes. Upload/download routes
-are explicit, not static files. Typed File method parameters can resolve canonical
-local absolute File URLs after package import. `public` metadata is not by itself
-an access rule. Read the [File capability guide](../packages/n3tx-files/docs/file.md)
-for materialization, caller propagation, byte access and storage lifecycle.
+`File(ScopedMixin, ActorModel)` owns metadata; FileStore owns bytes. Supply
+the parent's canonical URL with the multipart upload.
+[File routes, materialization and lifecycle](../packages/n3tx-files/docs/file.md)
 
 ## File Layout
 
-Core model files live under `packages/n3tx-core/src/n3tx_core/models/`.
-ActorModel lives in the actors package; ViewableMixin in UI; AgentMixin in agents.
-The old `n3tx.core.*` import layout is not the current package API.
+Core models: `packages/n3tx-core/src/n3tx_core/models/`. ActorModel, ViewableMixin
+and AgentMixin live in actors, UI and agents respectively.
+
+## Changelog
+
+- 2026-12-13: Document scoped models and File composition.
