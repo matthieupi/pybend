@@ -34,6 +34,7 @@ import asyncio
 import inspect
 import logging
 from copy import deepcopy
+from functools import partial
 from typing import ClassVar
 
 from pydantic import BaseModel, ConfigDict, ValidationError
@@ -498,6 +499,14 @@ class ActorModel(Actor, ProtoModel):
         Subscribers are future consumers: federation outbox, agent monitor,
         audit logger, websocket bridge. In Wave 0, _subscribers is empty —
         the infrastructure exists but no consumers yet."""
+        if not cls._subscribers:
+            return
+        pending = getattr(getattr(cls, "storage", None), "_after_commit", None)
+        if pending is not None:
+            # Require the scheduler before committing a subscribed write.
+            asyncio.get_running_loop()
+            pending.append(partial(cls._publish_lifecycle, event, data))
+            return
         for subscriber_addr in cls._subscribers:
             asyncio.create_task(cls.send(TX(
                 name='LIFECYCLE',
@@ -508,6 +517,7 @@ class ActorModel(Actor, ProtoModel):
 
 
 # Changelog
+# - 2026-12-17: Defer lifecycle events during atomic storage operations.
 # - 2026-12-13: Preserve MethodError status from awaited model actions.
 # - 2026-11-10: Import native LIST predicates, ordering and TX 422 mapping;
 #   preserve metadata-only exposed-action caller injection unchanged.

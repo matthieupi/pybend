@@ -42,13 +42,26 @@ SQLiteStorage(database='database.db', pool_size=4, reference_resolver=None,
 |---|---|
 | Connections | Pooled, `check_same_thread=False`, WAL, 5000 ms busy timeout |
 | Concurrency | SQLite single-writer behavior; timeout can still end in lock errors |
-| Failure cleanup | Pool return does not roll back an open transaction after an exception |
+| Failure cleanup | Roll back failed writes; discard unfinished leases |
 | Test storage | File-backed temporary database; separate `:memory:` connections may see different stores |
 | Identifiers | `^[a-zA-Z_][a-zA-Z0-9_]*$`; values are bound parameters |
 | `auto_migrate` | Keyword-only Boolean controlling model registration, detailed below |
 
 After an uncertain write, verify the stored state before retrying. Keep raw
 SQL filters and identifiers under application control.
+
+#### Private synchronous transactions
+
+`with storage._transaction():` starts `BEGIN IMMEDIATE` before the first
+read. Native CRUD on that same `SQLiteStorage` instance and thread shares
+one connection. Normal exit commits once. Let exceptions, including late
+validation failures, escape the block to roll back all its writes.
+
+Actor lifecycle notifications wait for commit and are dropped on rollback.
+Configured subscribers require a running event loop.
+Do not nest on the same storage, await, or switch tasks inside the block.
+Other threads, storage instances, in-memory object changes and external
+effects are outside the transaction. Ordinary CRUD still commits per write.
 
 ### StorableMixin CRUD
 
@@ -102,8 +115,8 @@ Use the returned instance.
 | Empty patch | Current entity, no write |
 
 Generated HTTP adds [protected-field and patch-policy checks](../../../docs/API_CRUD_ENDPOINTS.md#update-resource);
-trusted Python updates do not. Read/validate/write has no optimistic version
-check or spanning transaction. Saves and domain append/remove/toggle actions are
+trusted Python updates do not. By default, read/validate/write has no optimistic
+version check or spanning transaction. Saves and domain collection actions are
 last-write-wins unless the application supplies concurrency control.
 
 ### Pagination Response Shape
@@ -115,7 +128,7 @@ and maps invalid pagination to 422.
 
 Without `limit`, SQLite ignores `offset` and returns `[instances]`. A limit returns
 `{'data': [instances], 'meta': {'total': ..., 'limit': ..., 'offset': ..., 'has_more': ...}}`.
-Count and page reads are not a concurrent snapshot.
+Outside a transaction, count and page reads are not a concurrent snapshot.
 
 ### Native list ordering
 
@@ -265,3 +278,4 @@ place. `down()` cannot recover dropped data; keep a tested backup.
 ## Changelog
 
 - 2026-12-13: Describe scope indexes and scoped-table compatibility checks.
+- 2026-12-17: Document private SQLite transactions and pool cleanup.
