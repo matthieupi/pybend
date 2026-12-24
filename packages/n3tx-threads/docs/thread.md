@@ -5,6 +5,43 @@ Register `n3tx_threads.TTX` once. Use `Thread` and `Message` for
 [NoteMixin](#notes-and-caller-propagation) to a host model. Each typed class
 reads and writes the same `ttx` table and returns `/TTX/<id>` identities.
 
+## Operation decisions
+
+`POST /TTX/{id}/authorize` and `POST /TTX/{id}/dismiss` are denied by
+default. Enable their endpoint policies only for trusted operation roots.
+Generic writes to roots, metadata and proposals must remain disabled.
+
+The caller must own and originate the active base TTX. A registered
+`table/id` target opts in by naming the operation and allowed models:
+
+```python
+# On the Event model; create a Venue and update this Event.
+__proposal_models__ = {"plan": (Venue,)}
+```
+
+`meta.review` must contain `state: "ready"` and `items`: the ordered
+canonical URLs of its direct, same-owner `PROPOSE` replies from that target.
+Each proposal's `data` declares `model`, `target` (a canonical URL for an
+update or `null` for creation), `draft` and `editable` field names. Optional
+`label` and `summary` are display text, never mutation inputs. Only the
+original member can be updated on the originating model. A scalar `Ref[Venue]`
+in a later draft can refer to the earlier Venue proposal by TTX URL. The
+resolved member must be readable and stored on the same connection. Text
+and nested JSON never undergo reference substitution.
+
+`AUTHORIZE` accepts field corrections keyed by proposal URL (default `{}`).
+Native model access checks, validation, CRUD, optional `document: true`
+links via `DOCUMENT`, and the `applied_refs` receipt share a synchronous
+SQLite transaction. `DISMISS` records a terminal decision without CRUD on
+the proposed records. Neither action replays arbitrary commands.
+
+All participating tables must use the same storage. Opt in only models
+whose writes stay in this transaction: no external calls or asynchronous
+work. A model can supply `__proposal_lock__` for application lock ordering
+and `_validate_proposals(items, edits, user)` for fresh domain checks.
+Validation must be synchronous, with `edits=None` identifying dismissal.
+A history read, archive operation or ordinary conversation never approves work.
+
 ## Representation and persistence
 
 | Canonical field | Contract |
@@ -241,3 +278,7 @@ Native stages still own fields, methods and references. The extension adds no
 storage, HTTP aliases, browser dispatch or recursive schema-reference repair.
 Runtime `.value` performs typed validation; aliases and complex recursive schema
 closure remain unsupported.
+
+<!-- Changelog
+- 2026-12-17: Document native atomic proposals and typed provisional links.
+- 2026-12-17: Document opt-in AUTHORIZE and DISMISS on operation roots. -->

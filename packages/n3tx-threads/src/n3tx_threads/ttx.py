@@ -16,6 +16,7 @@ API Surface:
     TTX.OPEN_THREAD    — Find/create a local owner-specific conversation root
     TTX.ATTACH         — Attach any TTX to a saved canonical parent
     TTX.MESSAGE/MARK_READ — Explicit local send and read actions
+    TTX.AUTHORIZE/DISMISS — Settle a pinned proposal batch atomically
     .tx() / .ttx()       — Convert a typed object to transport or storage
 
 Note and NoteMixin live in note.py; Thread lives in thread.py. Import public
@@ -56,9 +57,11 @@ Usage:
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import asdict
 import re
+import sqlite3
 from time import time
 from typing import ClassVar, Literal, Optional
 from uuid import uuid4
@@ -71,12 +74,17 @@ from pydantic import (
 from n3tx_actors.actor import Actor
 from n3tx_actors.models.actor_model import ActorModel
 from n3tx_actors.tx import TX
-from n3tx_core.authorize import NEVER
+from n3tx_core.authorize import (
+    AccessContext, AccessDenied, DefaultResolver, NEVER,
+)
+from n3tx_core.models.documentable_mixin import _lock as _document_lock
+from n3tx_core.models.ref import local_ref_id, public_id_url
 from n3tx_core.models.storable_mixin import StorableMixin
 from n3tx_core.models.proto_model import ProtoModel
 from n3tx_core.utils.descriptors import fullmethod
 from n3tx_core.utils.decorators import expose_route
 from n3tx_core.utils.erroring import MethodError
+from n3tx_core.utils.introspection import get_ref_fields
 from n3tx_core.utils.registrar import registered_models
 
 
@@ -444,6 +452,98 @@ class TTX(ActorModel, auto_register=False):
         if _local_user(root.source, users) == owner_id:
             raise MethodError("A conversation requires a different peer", 400)
         return root
+
+    @expose_route("/authorize", methods=["POST"], access=NEVER)
+    def AUTHORIZE(
+        self, edits: dict[str, object] | None = None, user: dict | None = None,
+    ) -> dict[str, object]:
+        """Approve the pinned batch, with corrections keyed by proposal URL."""
+        if edits is None:
+            edits = {}
+        if not isinstance(edits, dict):
+            raise MethodError("Expected proposal edits", 400)
+        return self._decide(edits, user)
+
+    @expose_route("/dismiss", methods=["POST"], access=NEVER)
+    def DISMISS(self, user: dict) -> dict[str, object]:
+        """Decline a pending batch without approving any business effects."""
+        return self._decide(None, user)
+
+    def _decide(self, edits: dict | None, user: dict) -> dict:
+        """Serialize decisions before reloading the root and business rows."""
+        table, _, key = self.target.partition("/")
+        model = registered_models.get(table)
+        allowed = getattr(model, "__proposal_models__", {}).get(self.name)
+        if (
+            allowed is None or model.storage is not TTX.storage
+            or not re.fullmatch(r"[1-9][0-9]{0,18}", key)
+            or int(key) >= 2**63 or not hasattr(TTX.storage, "_transaction")
+        ):
+            raise MethodError("Unsupported review target", 403)
+        # 0. Follow ordinary document writes: application, documents, SQLite.
+        lock = getattr(model, "__proposal_lock__", nullcontext())
+        try:
+            with lock, _document_lock, TTX.storage._transaction():
+                root, items = self._review_items(edits, user)
+                target = model.get(int(key))
+                if target is None:
+                    raise MethodError("Review target unavailable", 404)
+                resolver = DefaultResolver()
+                for action in ("read", "update"):
+                    ctx = AccessContext(user, action, model, target)
+                    resolver.authorize(ctx)
+                validate = getattr(model, "_validate_proposals", None)
+                if validate:
+                    validate(target, items, edits, user)
+                # 1. Only server-declared models and CRUD are eligible.
+                review = dict(root.meta["review"])
+                if edits is None:
+                    review["state"] = "dismissed"
+                else:
+                    models = {m.__name__: m for m in (*allowed, model)}
+                    saved = {}
+                    for item, ref in zip(items, review["items"]):
+                        saved[ref] = _apply_proposal(
+                            target, models, item.data, edits.get(ref, {}),
+                            saved, user, resolver,
+                        )
+                    review.update(state="applied", applied_refs=saved)
+                root.update({"meta": {**root.meta, "review": review}})
+                return {
+                    "ttx_ref": public_id_url(root.id, target_cls=TTX), **review,
+                }
+        except AccessDenied as error:
+            raise MethodError("Review access denied", 403) from error
+        except ValueError as error:
+            raise MethodError("Invalid proposal", 422) from error
+        except (sqlite3.Error, RuntimeError) as error:
+            raise MethodError("Review could not be saved", 409) from error
+
+    def _review_items(self, edits, user):
+        """Verify the exact ordered batch, not arbitrary stored commands."""
+        _, uid, source = _caller(user)
+        root = TTX.get(self.id)
+        if (
+            not root or root.user_owner != uid or root.source != source
+            or root.target != self.target or root.name != self.name
+        ):
+            raise MethodError("Review unavailable", 403)
+        review = root.meta.get("review")
+        if (
+            root.kind or "agent_history" in root.meta
+            or not isinstance(review, dict) or review.get("state") != "ready"
+            or not isinstance(review.get("items"), list) or not review["items"]
+        ):
+            raise MethodError("No pending review", 409)
+        # 1. Require the exact ordered batch published by the local target.
+        items = TTX.list(where={
+            "target": f"ttx/{root.id}", "source": root.target,
+            "name": "PROPOSE", "kind": "", "user_owner": uid,
+        }, order_asc="id")
+        refs = [public_id_url(item.id, target_cls=TTX) for item in items]
+        if refs != review["items"] or (edits and edits.keys() - set(refs)):
+            raise MethodError("Invalid review batch", 409)
+        return root, items
 
     @expose_route("/message", methods=["POST"])
     async def MESSAGE(
@@ -817,7 +917,71 @@ class TTX(ActorModel, auto_register=False):
         return self.ttx().model_response(**kwargs)
 
 
+def _review_member(model, ref, user):
+    """Resolve an exact readable member on the batch connection."""
+    key = local_ref_id(ref, target_cls=model)
+    if (
+        type(key) is not int or not 0 < key < 2**63
+        or ref != public_id_url(key, target_cls=model)
+        or getattr(model, "storage", None) is not TTX.storage
+        or not (record := model.get(key))
+    ):
+        raise MethodError("Unresolved proposal reference", 409)
+    DefaultResolver().authorize(AccessContext(user, "read", model, record))
+    return record
+
+
+def _apply_proposal(source, models, data, edits, saved, user, resolver):
+    """Apply one typed draft; only earlier proposal IDs can become links."""
+    # 0. Never take a target, action or editable field list from the caller.
+    name = data.get("model")
+    model = models.get(name) if isinstance(name, str) else None
+    draft = data.get("draft")
+    editable = data.get("editable", [])
+    if (
+        not model or registered_models.get(model.__tablename__) is not model
+        or model.storage is not TTX.storage or "target" not in data
+        or not isinstance(draft, dict) or not isinstance(edits, dict)
+        or not isinstance(editable, list)
+        or not all(isinstance(key, str) for key in editable)
+        or not edits.keys() <= draft.keys() & set(editable)
+        or not draft.keys() <= model.model_fields.keys()
+        or draft.keys() & {"id", "user_owner"}
+        or edits.keys() & set(getattr(model, "__protected_fields__", ()))
+    ):
+        raise MethodError("Invalid proposal fields", 400)
+    values = {**draft, **edits}
+    # 1. Resolve only scalar Ref fields. Ordinary text remains opaque.
+    for field, related in get_ref_fields(model):
+        value = values.get(field)
+        if field in edits or value is not None and not isinstance(value, str):
+            raise MethodError("Invalid proposed relationship", 400)
+        if value is not None:
+            values[field] = saved.get(value, value)
+            _review_member(related, values[field], user)
+    # 2. Reuse native model policy, validation, persistence and documentation.
+    ref = data["target"]
+    if model is type(source) and ref != public_id_url(source, target_cls=model):
+        raise MethodError("Review target mismatch", 403)
+    if ref is None:
+        candidate = model(**values)
+        resolver.authorize(AccessContext(user, "create", model, candidate))
+        record = model.create(candidate)
+    else:
+        record = _review_member(model, ref, user)
+        if values:
+            resolver.authorize(AccessContext(
+                user, "update", model, record, patch=values,
+            ))
+            record = record.update(values)
+    if data.get("document") is True:
+        record.DOCUMENT(source, user=user)
+    return public_id_url(record, target_cls=model)
+
+
 # Changelog
+# - 2026-12-17: Resolve ordered references and settle via native scoped CRUD.
+# - 2026-12-17: Add opt-in owner decisions for pinned operation proposals.
 # - 2026-12-04: Select one archive state per read; keep exact-ID mutation
 #   lookups and DM reopen available through separate archived lookups.
 # - 2026-11-11: Accept any TTX parent/entry in ATTACH without input mutation;
